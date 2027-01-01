@@ -22,6 +22,9 @@ a webcam. Public Clippy stays simple.
   while it's connected, without a game being open. "Start with games" off pauses it too.
 - **On top:** up to 8 capture cards, webcams, windows, monitors or images. Each has a place, a size, a show switch and, where
   it has sound, a sound choice and volume. Changes apply at once, also during a recording, and never empty the replay.
+- Every layer can be made see-through, and can leave out one background colour (1.1.0). The colour is guessed from the
+  picture's edge, or picked with the browser's own eyedropper. Finding a person without a plain background behind them would
+  need an AI model running during games, so it isn't done.
 - Layers also show on desktop recordings.
 - **Sources screen:** the frame with boxes to drag and resize, and the list beside it. Cards, cameras and images show live.
   Games, windows and monitors show as named plates.
@@ -31,7 +34,8 @@ a webcam. Public Clippy stays simple.
 - `capture/device.rs`: cards and cameras through Media Foundation, on the graphics card. One reader per device, shared by the
   recorder and the Sources screen. Picks the format nearest the clip's size and frame rate.
 - `capture/compose.rs`: each layer is scaled into its own small picture only when it changes, then copied onto the frame.
-  Images are blended by a tiny shader, so see-through parts work.
+  Images, and layers with transparency or a colour left out, are blended by a tiny shader instead. `ui/cutout.js` does the
+  same sums for the Sources screen.
 - `settings.rs`: `main` and `layers`.
 
 ## Limits

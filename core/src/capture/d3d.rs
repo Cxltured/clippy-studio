@@ -84,23 +84,29 @@ pub fn letterbox(src: (u32, u32), dst: (u32, u32)) -> RECT {
     RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
 }
 
-/// Scales and converts a picture to NV12 on the GPU's video unit.
+/// Scales a picture on the GPU's video unit, and converts it to NV12 unless it's asked for plain colours.
 pub struct Scaler {
     video: ID3D11VideoDevice,
     vctx: ID3D11VideoContext1,
     out: (u32, u32),
     fill: bool,
+    rgb: bool,
     current: Option<((u32, u32), ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
 }
 
 impl Scaler {
     pub fn new(gpu: &Gpu, out: (u32, u32)) -> Result<Self> {
-        Ok(Self { video: gpu.device.cast()?, vctx: gpu.ctx.cast()?, out, fill: false, current: None })
+        Ok(Self { video: gpu.device.cast()?, vctx: gpu.ctx.cast()?, out, fill: false, rgb: false, current: None })
     }
 
     /// Fills `out` completely instead of leaving bars. Give it a crop of the right shape.
     pub fn filling(gpu: &Gpu, out: (u32, u32)) -> Result<Self> {
         Ok(Self { fill: true, ..Self::new(gpu, out)? })
+    }
+
+    /// The same, but into BGRA, for a shader to work with.
+    pub fn colours(gpu: &Gpu, out: (u32, u32)) -> Result<Self> {
+        Ok(Self { rgb: true, ..Self::filling(gpu, out)? })
     }
 
     /// `crop` is the part of `src` to use. `src` may be BGRA (screen) or NV12 (decoded video).
@@ -122,15 +128,11 @@ impl Scaler {
                 };
                 let en = self.video.CreateVideoProcessorEnumerator(&desc)?;
                 let vp = self.video.CreateVideoProcessor(&en, 0)?;
-                let rgb = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+                let space = |rgb| if rgb { DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 } else { DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 };
                 self.vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
                 self.vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-                self.vctx.VideoProcessorSetStreamColorSpace1(
-                    &vp,
-                    0,
-                    if rgb { DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 } else { DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 },
-                );
-                self.vctx.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+                self.vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, space(d.Format == DXGI_FORMAT_B8G8R8A8_UNORM));
+                self.vctx.VideoProcessorSetOutputColorSpace1(&vp, space(self.rgb));
                 self.current = Some((size, en, vp));
             }
             let (_, en, vp) = self.current.as_ref().unwrap();

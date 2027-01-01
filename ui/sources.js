@@ -1,11 +1,12 @@
 // The Sources screen: the frame as it will be recorded, with everything on top of it in boxes you can drag and resize.
 import { $, app, call, el, note, paint, tryCall } from './api.js';
+import { cutOut, edgeColour } from './cutout.js';
 import { redraw } from './main.js';
 
 const box = $('sources'), frame = $('frame'), side = $('sources-side');
 const MOST = 8, SMALLEST = 0.04, SNAP = 0.012;
 let found = { devices: [], windows: [], monitors: [], sounds: [] };
-let chosen = null, adding = false, looking = 0;
+let chosen = null, adding = false, looking = 0, picking = false;
 const plates = new Map(); // layer id, or 'main' -> its box
 
 const layers = () => app.settings.layers;
@@ -29,14 +30,16 @@ box.addEventListener('cancel', e => { e.preventDefault(); if (adding) { adding =
 $('open-sources').onclick = openSources;
 
 // One change at a time, so a quick second one can't undo the first.
-let queue = Promise.resolve();
+let queue = Promise.resolve(), newest = 0;
 function save(part) {
+  const me = ++newest;
   Object.assign(app.settings, part);
   return queue = queue.then(async () => {
     const r = await tryCall('apply_settings', { settings: app.settings });
     if (!r) return;
     // Places are kept as they are on screen; the recorder rounds to the same spot.
-    if (!dragging) app.settings = r[0];
+    // An answer to an older change doesn't know about the newer one still waiting.
+    if (!dragging && me === newest) app.settings = r[0];
     redraw();
   });
 }
@@ -50,11 +53,11 @@ function plate(key, s) {
   const is = s ? `${s.kind}|${s.id ?? ''}|${s.file ?? ''}|${s.exe ?? ''}` : 'game';
   if (p?.is === is) return p;
   p?.remove();
-  p = el('div.plate');
+  p = el('div.plate' + (s?.kind === 'image' ? '.image' : ''));
   p.is = is;
   plates.set(key, p);
   if (s?.kind === 'device') p.append(el('canvas'), el('span'));
-  else if (s?.kind === 'image') { p.append(el('img', { alt: '', draggable: false })); picture(p, s.file); }
+  else if (s?.kind === 'image') { p.append(el('canvas')); picture(p, s.file); }
   else p.append(el('span'));
   return p;
 }
@@ -63,12 +66,33 @@ async function picture(p, file) {
   // It can only be shown once it's saved as a source.
   await queue;
   try {
-    const url = URL.createObjectURL(new Blob([await call('layer_image', { file })]));
-    const img = p.querySelector('img');
-    img.onload = img.onerror = () => URL.revokeObjectURL(url);
-    img.src = url;
-  } catch (e) { note(e, true); }
+    const blob = new Blob([await call('layer_image', { file })]);
+    // As the recorder reads it, which is without turning photos round.
+    const full = await createImageBitmap(blob, { imageOrientation: 'none' });
+    const k = Math.min(1, 960 / Math.max(full.width, full.height)), c = new OffscreenCanvas(Math.max(1, Math.round(full.width * k)), Math.max(1, Math.round(full.height * k)));
+    const d = c.getContext('2d');
+    d.imageSmoothingQuality = 'high';
+    d.drawImage(full, 0, 0, c.width, c.height);
+    full.close();
+    p.raw = d.getImageData(0, 0, c.width, c.height);
+    show(p);
+  } catch (e) { note(String(e), true); }
 }
+
+/** Draws a source's newest picture the way its layer wants it, without its background. */
+function show(p) {
+  const c = p.querySelector('canvas'), { raw, mix } = p;
+  if (mix) {
+    p.classList.toggle('through', !!(mix.cut || mix.clear));
+    if (c) c.style.opacity = 1 - (mix.clear ?? 0) / 100;
+    else p.style.setProperty('--solid', `${100 - (mix.clear ?? 0)}%`);
+  }
+  if (!c || !raw) return;
+  if (c.width !== raw.width || c.height !== raw.height) { c.width = raw.width; c.height = raw.height; }
+  c.getContext('2d').putImageData(mix?.cut && !picking ? cutOut(raw, mix) : raw, 0, 0);
+}
+/** Shows a change before it's saved, while a slider moves. */
+function mixed(p, l) { p.mix = { cut: l.cut, clear: l.clear, cut_reach: l.cut_reach ?? 0, cut_soft: l.cut_soft ?? 0 }; show(p); }
 
 function put(p, l) {
   p.style.left = `${l.x * 100}%`; p.style.top = `${l.y * 100}%`;
@@ -79,6 +103,8 @@ function drawFrame() {
   const { main } = app.settings;
   const back = plate('main', main);
   back.classList.add('back');
+  // Squares behind everything, as picture editors do, so see-through parts can be told from black ones.
+  frame.classList.toggle('squares', main?.kind !== 'device' && layers().some(l => l.on && (l.cut || l.clear)));
   if (main?.kind !== 'device') back.querySelector('span').textContent = main ? named(main) : 'Your game';
   const boxes = layers().map(l => {
     const p = plate(l.key, l);
@@ -97,6 +123,7 @@ function drawFrame() {
     p.onkeydown = e => keys(e, l.key);
     p.onfocus = () => choose(l.key);
     put(p, l);
+    if (p.was !== [l.cut, l.clear, l.cut_reach, l.cut_soft].join()) { p.was = [l.cut, l.clear, l.cut_reach, l.cut_soft].join(); mixed(p, l); }
     return p;
   });
   const keep = new Set(['main', ...layers().map(l => l.key)]);
@@ -187,11 +214,7 @@ async function look() {
         if (looking !== me) return;
         if (!buf.byteLength) { if (!troubled.has(id)) { troubled.set(id, 1); say(`Opening ${same[0][1].name}`); } return; }
         const [w, h] = new Uint32Array(buf.slice(0, 8)), data = new ImageData(new Uint8ClampedArray(buf, 8), w, h);
-        for (const p of spots()) {
-          const c = p.querySelector('canvas');
-          if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-          c.getContext('2d').putImageData(data, 0, 0);
-        }
+        for (const p of spots()) { p.raw = data; show(p); }
         troubled.set(id, 0);
         say('');
       } catch (e) { troubled.set(id, 2); say(String(e)); }
@@ -225,7 +248,7 @@ function row(l) {
   const i = layers().indexOf(l);
   const shift = by => { const a = [...layers()]; a.splice(i, 1); a.splice(i + by, 0, l); save({ layers: a }); draw(); };
   const fit = l.kind === 'image' ? null : link('Fill frame', () => { change(l.key, { x: 0, y: 0, w: 1, h: 1 }); draw(); });
-  item.append(...sound(l, part => change(l.key, part)), el('div.links', {}, i < layers().length - 1 ? link('Forward', () => shift(1)) : null, i ? link('Back', () => shift(-1)) : null, fit, link('Remove', () => remove(l.key))));
+  item.append(...looks(l), ...sound(l, part => change(l.key, part)), el('div.links', {}, i < layers().length - 1 ? link('Forward', () => shift(1)) : null, i ? link('Back', () => shift(-1)) : null, fit, link('Remove', () => remove(l.key))));
   return item;
 }
 
@@ -236,6 +259,47 @@ function remove(id) {
   save({ layers: was.filter(l => l.key !== id) });
   draw();
   note(`${named(gone)} removed`, false, ['Undo', () => { if (layers().length < MOST) save({ layers: [...layers(), gone] }); draw(); }]);
+}
+
+const slider = (label, value, max, moving, done) => {
+  const out = el('output', {}, `${value}%`), r = el('input', { type: 'range', min: 0, max, step: 1, value, ariaLabel: label });
+  r.oninput = () => { out.textContent = `${r.value}%`; paint(r); moving(+r.value); };
+  r.onchange = () => done(+r.value);
+  paint(r);
+  return el('label.dial', {}, el('span', {}, label), out, r);
+};
+
+/** How see-through a layer is, and which background colour it leaves out. */
+function looks(l) {
+  const now = () => layers().find(x => x.key === l.key), p = plates.get(l.key);
+  const moving = part => mixed(p, { ...now(), ...part });
+  const set = part => { const done = change(l.key, part); drawFrame(); return done; };
+  const dial = (label, name, max) => slider(label, now()[name] ?? 0, max, v => moving({ [name]: v }), v => set({ [name]: v }));
+  const on = el('input.switch', { type: 'checkbox', checked: !!l.cut });
+  const more = el('div.cut', { hidden: !l.cut });
+  const colour = el('input.swatch', { type: 'color', value: l.cut || '#00ff00', ariaLabel: 'Background colour' });
+  const use = c => { colour.value = c; set({ cut: c }); };
+  colour.oninput = () => moving({ cut: colour.value });
+  colour.onchange = () => use(colour.value);
+  const pick = el('button.btn', { onclick: async () => {
+    // The whole picture comes back while choosing, so there's a background to click.
+    picking = true; show(p);
+    try { use((await new EyeDropper().open()).sRGBHex); } catch {} // Esc
+    picking = false; show(p);
+  } }, 'Pick colour');
+  const fill = () => more.replaceChildren(el('div.links', {}, colour, pick), dial('Amount', 'cut_reach', 100), dial('Soft edges', 'cut_soft', 100),
+    el('p.meta', {}, { image: 'Everything in this colour goes, also inside the image.', device: 'Needs one plain colour behind you, such as a green screen.' }[l.kind] ?? 'Click the colour in the window itself. It\'s left out of the clip, this screen only shows a box.'));
+  on.onchange = () => {
+    if (!on.checked) { set({ cut: '' }); more.hidden = true; return; }
+    const guess = p.raw && edgeColour(p.raw);
+    // Drawings and logos have hard edges that fade into their background. Cameras are noisier.
+    colour.value = guess ?? '#00ff00';
+    set({ cut: colour.value, ...(l.kind === 'image' ? { cut_reach: 10, cut_soft: 40 } : { cut_reach: 20, cut_soft: 15 }) });
+    fill(); more.hidden = false;
+    if (p.raw && !guess) note('No plain background found. Press Pick colour and click the one to remove.');
+  };
+  fill();
+  return [dial('Transparency', 'clear', 95), el('label.stack-head', {}, el('span.grow', {}, 'Remove background'), on), more];
 }
 
 /** The sound choice and volume for a source that can have sound. */

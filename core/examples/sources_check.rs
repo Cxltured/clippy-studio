@@ -88,7 +88,13 @@ fn main() {
     for i in 0..w * h {
         bmp.extend(if i % w < w / 2 { [0, 0, 255, 128] } else { [0, 255, 0, 0] });
     }
-    std::fs::write(dir.join("layer-1.bmp"), bmp).unwrap();
+    std::fs::write(dir.join("layer-1.bmp"), &bmp).unwrap();
+    // A solid white image with a dark square in the middle, as a logo saved without see-through parts.
+    for i in 0..(w * h) as usize {
+        let inside = [i as u32 % w, i as u32 / w].iter().all(|v| (16..48).contains(v));
+        bmp[138 + i * 4..][..4].copy_from_slice(&if inside { [60, 30, 120, 255] } else { [255; 4] });
+    }
+    std::fs::write(dir.join("layer-2.bmp"), bmp).unwrap();
     *device::FAKE.lock().unwrap() = Some(card.clone());
 
     let mut bad = 0;
@@ -98,7 +104,7 @@ fn main() {
     };
     let card_feed = Feed::Device { id: device::FAKE_ID.into(), name: "Test Capture Card".into() };
     let input = |feed: Feed| Input { feed, sound: String::new(), volume: 100 };
-    let layer = |id, feed: Feed, x, y, w, h| Layer { key: id, on: true, x, y, w, h, input: input(feed) };
+    let layer = |id, feed: Feed, x, y, w, h| Layer { key: id, on: true, x, y, w, h, blend: Blend::default(), input: input(feed) };
     let s0 = Settings { clip_seconds: 10, mic: false, clips_dir: dir.join("clips"), hotkey_clip: "Ctrl+Alt+Shift+F23".into(), hotkey_record: "Ctrl+Alt+Shift+F22".into(), hotkey_desktop: "Ctrl+Alt+Shift+F21".into(), sound: false, added_games: vec!["fake_game.exe".into()], ..Default::default() };
     let (tx, rx) = mpsc::channel();
     let e = Engine::start(s0.clone(), &dir.join("catalog.json"), move |ev| drop(tx.send(ev)));
@@ -173,8 +179,38 @@ fn main() {
     let f = frame(&rec, info.seconds - 0.7);
     check("hidden again leaves no trace", near(f(0.3, 0.6), blue) && near(f(0.15, 0.2), blue) && near(f(0.84, 0.84), blue), format!("{:?}", f(0.3, 0.6)));
 
-    // The card as the main picture, with the game's window on top.
+    // Backgrounds left out, and layers that are half see-through. Plain first, then changed while recording.
     let game_window = Feed::Window { exe: "fake_game.exe".into(), title: "Fake Game".into() };
+    let logo = Feed::Image { file: "layer-2.bmp".into(), name: "Logo".into() };
+    let mixed = vec![layer(11, card_feed.clone(), 0.05, 0.05, 0.4, 0.4), layer(12, card_feed.clone(), 0.55, 0.05, 0.4, 0.4), layer(13, logo, 0.05, 0.55, 0.2, 0.3), layer(14, card_feed.clone(), 0.55, 0.55, 0.4, 0.4), layer(15, game_window.clone(), 0.55, 0.55, 0.4, 0.4)];
+    e.apply(Settings { layers: mixed.clone(), ..s0.clone() });
+    pause(2500);
+    e.press(Action::Record);
+    pause(2000);
+    let hex = |c: [i32; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let mut cut = mixed;
+    cut[0].blend = Blend { cut: hex(plain[0]), cut_reach: 15, cut_soft: 10, clear: 0 };
+    cut[1].blend = Blend { clear: 50, ..Default::default() };
+    cut[2].blend = Blend { cut: "#ffffff".into(), cut_reach: 10, cut_soft: 40, clear: 0 };
+    cut[4].blend = Blend { cut: hex(blue), cut_reach: 15, cut_soft: 10, clear: 0 };
+    e.apply(Settings { layers: cut, ..s0.clone() });
+    pause(3000);
+    let rec2 = save(Action::Record);
+    let f = frame(&rec2, 1.0);
+    check("without it, a logo keeps its white box", near(f(0.07, 0.58), [255; 3]) && near(f(0.15, 0.7), [120, 30, 60]), format!("{:?}", [f(0.07, 0.58), f(0.15, 0.7)]));
+    let f = frame(&rec2, 4.0);
+    check("the white box is gone and the logo stays", near(f(0.07, 0.58), blue) && near(f(0.15, 0.7), [120, 30, 60]), format!("{:?}", [f(0.07, 0.58), f(0.15, 0.7)]));
+    let q = quarters(&f, 0.05, 0.05, 0.4, 0.4);
+    check("a colour is left out of a card, and only that one", same(q, [blue, plain[1], plain[2], plain[3]]), format!("{q:?}"));
+    let half = plain.map(|c| [0, 1, 2].map(|i| (c[i] + blue[i]) / 2));
+    let q = quarters(&f, 0.55, 0.05, 0.4, 0.4);
+    check("a card at half shows half the game", same(q, half), format!("{q:?} wants {half:?}"));
+    let q = quarters(&f, 0.55, 0.55, 0.4, 0.4);
+    check("a colour is left out of a window, with the card behind it", same(q, plain) && near(f(0.5512, 0.75), red), format!("{q:?} {:?}", f(0.5512, 0.75)));
+    e.apply(s0.clone());
+    pause(800);
+
+    // The card as the main picture, with the game's window on top.
     let s2 = Settings { main: Some(input(card_feed.clone())), layers: vec![Layer { input: Input { sound: "on".into(), volume: 200, ..input(game_window.clone()) }, ..layer(9, game_window, 0.0, 0.0, 0.5, 0.5) }], ..s0.clone() };
     e.apply(s2.clone());
     wait("the card", 10, &|| e.state().since.is_some());

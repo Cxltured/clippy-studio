@@ -1,12 +1,12 @@
 //! Puts other sources on top of the main picture. Each one is scaled into its own small picture only when it changes, and that is
-//! copied onto the frame. It all stays on the graphics card, and with no sources nothing here runs.
+//! copied onto the frame, or blended onto it if something behind it should show. It all stays on the graphics card, and with no sources nothing here runs.
 use super::d3d::{Gpu, Scaler};
 use super::device::{self, Device, Want};
 use super::screen::Target;
 use super::wgc::WindowCapture;
 use super::{init_thread, monitors};
 use crate::detect::watch;
-use crate::settings::{Feed, Layer};
+use crate::settings::{Blend, Feed, Layer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -84,12 +84,19 @@ enum From {
     Image(Arc<Still>),
 }
 
+/// A source's picture at the size it's shown.
+struct Tile {
+    texture: ID3D11Texture2D,
+    /// For the painter, if it has to be blended instead of copied.
+    view: Option<ID3D11ShaderResourceView>,
+}
+
 struct Drawn {
     layer: Layer,
     at: RECT,
     from: From,
     scaler: Option<Scaler>,
-    tile: Option<ID3D11Texture2D>,
+    tile: Option<Tile>,
     /// The tile has a picture in it, or the image has loaded.
     ready: bool,
     broken: Option<String>,
@@ -137,7 +144,7 @@ impl Composer {
             let d = match old.iter().position(|d| d.layer.key == layer.key && d.layer.input.feed == layer.input.feed) {
                 Some(i) => {
                     let mut d = old.remove(i);
-                    if size(&d.at) != size(&at) {
+                    if size(&d.at) != size(&at) || d.layer.blend.is_plain() != layer.blend.is_plain() {
                         d.resized(self.want(&at));
                     }
                     (d.layer, d.at) = (layer, at);
@@ -209,15 +216,17 @@ impl Composer {
             if !d.ready {
                 continue;
             }
-            if let From::Image(s) = &d.from {
-                if let Some(Ok(image)) = s.0.get() {
-                    if self.painter.is_none() {
-                        self.painter = Some(unsafe { Painter::new(&self.gpu)? });
-                    }
-                    unsafe { self.painter.as_mut().unwrap().paint(&self.gpu, &image.0, to, &d.at)? };
+            let (view, solid) = match &d.from {
+                From::Image(s) => (s.0.get().and_then(|i| i.as_ref().ok()).map(|i| &i.0), false),
+                _ => (d.tile.as_ref().and_then(|t| t.view.as_ref()), true),
+            };
+            if let Some(view) = view {
+                if self.painter.is_none() {
+                    self.painter = Some(unsafe { Painter::new(&self.gpu)? });
                 }
+                unsafe { self.painter.as_mut().unwrap().paint(&self.gpu, view, &Mix::new(&d.layer.blend, solid), to, &d.at)? };
             } else if let Some(t) = &d.tile {
-                unsafe { self.gpu.ctx.CopySubresourceRegion(to, 0, d.at.left as u32, d.at.top as u32, 0, t, 0, None) };
+                unsafe { self.gpu.ctx.CopySubresourceRegion(to, 0, d.at.left as u32, d.at.top as u32, 0, &t.texture, 0, None) };
             }
         }
         Ok(())
@@ -248,7 +257,7 @@ impl Drawn {
     }
 
     fn update(&mut self, gpu: &Gpu) -> Result<bool> {
-        let to = size(&self.at);
+        let (to, plain) = (size(&self.at), self.layer.blend.is_plain());
         match &mut self.from {
             From::Image(s) => {
                 let new = !self.ready && matches!(s.0.get(), Some(Ok(_)));
@@ -257,7 +266,7 @@ impl Drawn {
             }
             From::Device(d, seen) => {
                 let Some(p) = d.latest(seen) else { return Ok(false) };
-                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to)?;
+                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to, plain)?;
                 s.blit(&p.texture, p.slice, cover(p.area(), to), t)?;
                 self.ready = true;
                 Ok(true)
@@ -267,7 +276,7 @@ impl Drawn {
                 let Ok(mut slot) = f.slot.try_lock() else { return Ok(false) };
                 let Some(c) = slot.as_mut() else { return Ok(false) };
                 let Some(p) = c.0.latest()? else { return Ok(false) };
-                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to)?;
+                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to, plain)?;
                 s.blit(&p.texture, 0, cover(p.crop, to), t)?;
                 self.ready = true;
                 Ok(true)
@@ -284,12 +293,50 @@ impl Drawn {
     }
 }
 
-fn tools<'a>(s: &'a mut Option<Scaler>, t: &'a mut Option<ID3D11Texture2D>, gpu: &Gpu, to: (u32, u32)) -> Result<(&'a mut Scaler, &'a ID3D11Texture2D)> {
+fn tools<'a>(s: &'a mut Option<Scaler>, t: &'a mut Option<Tile>, gpu: &Gpu, to: (u32, u32), plain: bool) -> Result<(&'a mut Scaler, &'a ID3D11Texture2D)> {
     if s.is_none() {
-        *t = Some(gpu.texture(to.0, to.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?);
-        *s = Some(Scaler::filling(gpu, to)?);
+        let (tile, scaler);
+        if plain {
+            tile = Tile { texture: gpu.texture(to.0, to.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?, view: None };
+            scaler = Scaler::filling(gpu, to)?;
+        } else {
+            let texture = gpu.texture(to.0, to.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
+            let mut view = None;
+            unsafe { gpu.device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+            tile = Tile { texture, view };
+            scaler = Scaler::colours(gpu, to)?;
+        }
+        (*t, *s) = (Some(tile), Some(scaler));
     }
-    Ok((s.as_mut().unwrap(), t.as_ref().unwrap()))
+    Ok((s.as_mut().unwrap(), &t.as_ref().unwrap().texture))
+}
+
+/// What the shader needs to know about a layer. Laid out as `Mix` in overlay.hlsl, and the same sums as `cutOut` in
+/// ui/cutout.js, which shows it on the Sources screen.
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct Mix {
+    key: [f32; 3],
+    /// Differences in colour up to here are background, and it fades in over `soft` after that.
+    reach: f32,
+    soft: f32,
+    /// How much a difference in brightness counts. Little for a real green screen, whose shadows are background too.
+    luma: f32,
+    strength: f32,
+    /// 1 if the picture itself has no see-through parts.
+    solid: f32,
+}
+
+impl Mix {
+    fn new(b: &Blend, solid: bool) -> Self {
+        let m = Self { key: [0.0; 3], reach: -1.0, soft: 1.0, luma: 0.0, strength: 1.0 - b.clear as f32 / 100.0, solid: solid as u32 as f32 };
+        let Some(key) = b.colour() else { return m };
+        let dot = |k: [f32; 3]| k.iter().zip(key).map(|(a, b)| a * b).sum::<f32>();
+        // Only greens and blues are used as screens.
+        let red = dot([0.5, -0.4542, -0.0458]);
+        let colourful = if red < 0.0 { dot([-0.1146, -0.3854, 0.5]).hypot(red) } else { 0.0 };
+        Self { key, reach: b.cut_reach as f32 / 200.0, soft: (b.cut_soft as f32 / 200.0).max(0.01), luma: 1.0 - 0.9 * (colourful / 0.15).min(1.0), ..m }
+    }
 }
 
 struct Held(WindowCapture);
@@ -424,7 +471,7 @@ unsafe fn upload(gpu: &Gpu, path: &Path) -> Result<ID3D11ShaderResourceView> {
     Ok(v)
 }
 
-/// Blends images, which video hardware can't do reliably.
+/// Blends pictures, which video hardware can't do reliably.
 struct Painter {
     lock: ID3D11Multithread,
     vs: ID3D11VertexShader,
@@ -432,6 +479,7 @@ struct Painter {
     uv: ID3D11PixelShader,
     blend: ID3D11BlendState,
     smooth: ID3D11SamplerState,
+    mix: ID3D11Buffer,
     /// For each frame in the encoder's set: its brightness half and its colour half.
     halves: Vec<(ID3D11Texture2D, [ID3D11RenderTargetView; 2])>,
 }
@@ -457,10 +505,13 @@ impl Painter {
         d.CreateBlendState(&b, Some(&mut blend))?;
         let s = D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() };
         d.CreateSamplerState(&s, Some(&mut smooth))?;
-        Ok(Self { lock: gpu.ctx.cast()?, vs: vs.unwrap(), y: y.unwrap(), uv: uv.unwrap(), blend: blend.unwrap(), smooth: smooth.unwrap(), halves: vec![] })
+        let m = D3D11_BUFFER_DESC { ByteWidth: size_of::<Mix>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+        let mut mix = None;
+        d.CreateBuffer(&m, None, Some(&mut mix))?;
+        Ok(Self { mix: mix.unwrap(), lock: gpu.ctx.cast()?, vs: vs.unwrap(), y: y.unwrap(), uv: uv.unwrap(), blend: blend.unwrap(), smooth: smooth.unwrap(), halves: vec![] })
     }
 
-    unsafe fn paint(&mut self, gpu: &Gpu, image: &ID3D11ShaderResourceView, to: &ID3D11Texture2D, at: &RECT) -> Result<()> {
+    unsafe fn paint(&mut self, gpu: &Gpu, image: &ID3D11ShaderResourceView, mix: &Mix, to: &ID3D11Texture2D, at: &RECT) -> Result<()> {
         if !self.halves.iter().any(|h| h.0 == *to) {
             let view = |f| {
                 let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: f, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
@@ -477,6 +528,8 @@ impl Painter {
         c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c.VSSetShader(&self.vs, None);
         c.PSSetShaderResources(0, Some(&[Some(image.clone())]));
+        c.UpdateSubresource(&self.mix, 0, None, (mix as *const Mix).cast(), 0, 0);
+        c.PSSetConstantBuffers(0, Some(&[Some(self.mix.clone())]));
         c.PSSetSamplers(0, Some(&[Some(self.smooth.clone())]));
         c.OMSetBlendState(&self.blend, None, u32::MAX);
         c.RSSetState(None);
@@ -506,7 +559,7 @@ mod tests {
     use crate::settings::Input;
 
     fn layer(x: f64, y: f64, w: f64, h: f64) -> Layer {
-        Layer { key: 1, on: true, x, y, w, h, input: Input { feed: Feed::Image { file: "a.png".into(), name: "a".into() }, sound: String::new(), volume: 100 } }
+        Layer { key: 1, on: true, x, y, w, h, blend: Blend::default(), input: Input { feed: Feed::Image { file: "a.png".into(), name: "a".into() }, sound: String::new(), volume: 100 } }
     }
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
@@ -535,6 +588,16 @@ mod tests {
         assert_eq!(cover(r(8, 30, 808, 630), (800, 600)), r(8, 30, 808, 630), "a window's inside");
         let tiny = cover(r(0, 0, 0, 0), (0, 0));
         assert!(tiny.right > tiny.left && tiny.bottom > tiny.top);
+    }
+
+    #[test]
+    fn shadows_count_for_grey_but_not_for_a_green_screen() {
+        let mix = |cut: &str| Mix::new(&Blend { clear: 25, cut: cut.into(), cut_reach: 20, cut_soft: 0 }, true);
+        let (none, green, screen, blue, white, black, logo) = (mix(""), mix("#00ff00"), mix("#3ca046"), mix("#2850b4"), mix("#ffffff"), mix("#000000"), mix("#782040"));
+        assert!(none.reach < 0.0 && none.strength == 0.75, "nothing is close enough to leave out");
+        assert!([&green, &screen, &blue].iter().all(|m| m.luma < 0.11), "{green:?} {screen:?} {blue:?}");
+        assert!([&white, &black, &logo].iter().all(|m| m.luma > 0.99), "{white:?} {black:?} {logo:?}");
+        assert!((green.reach - 0.1).abs() < 1e-6 && green.soft == 0.01);
     }
 
     #[test]

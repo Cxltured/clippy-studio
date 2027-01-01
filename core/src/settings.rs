@@ -71,6 +71,33 @@ pub struct Input {
     pub volume: u32,
 }
 
+/// How a layer mixes with what's behind it. All zero leaves it as it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Blend {
+    /// How see-through all of it is, in percent.
+    pub clear: u32,
+    /// The background colour to leave out, like a green screen, as "#rrggbb". Empty keeps everything.
+    pub cut: String,
+    /// How far from that colour still counts as background, and how gently it fades out after that, in percent.
+    pub cut_reach: u32,
+    pub cut_soft: u32,
+}
+
+impl Blend {
+    /// Nothing behind it can show, so it can simply be copied.
+    pub fn is_plain(&self) -> bool {
+        self.clear == 0 && self.cut.is_empty()
+    }
+
+    /// The colour to leave out: red, green and blue, 0 to 1.
+    pub fn colour(&self) -> Option<[f32; 3]> {
+        let hex = self.cut.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        Some([16, 8, 0].map(|s| (n >> s & 255) as f32 / 255.0))
+    }
+}
+
 /// A source on top of the main picture. Its place and size are parts of the whole frame, 0 to 1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
@@ -80,6 +107,8 @@ pub struct Layer {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(flatten)]
+    pub blend: Blend,
     #[serde(flatten)]
     pub input: Input,
 }
@@ -252,6 +281,12 @@ impl Settings {
             volume(&mut l.input);
             (l.w, l.h) = (l.w.clamp(0.04, 1.0), l.h.clamp(0.04, 1.0));
             (l.x, l.y) = (l.x.clamp(0.0, 1.0 - l.w), l.y.clamp(0.0, 1.0 - l.h));
+            let b = &mut l.blend;
+            // All the way would be the same as switching it off, but harder to find again.
+            (b.clear, b.cut_reach, b.cut_soft) = (b.clear.min(95), b.cut_reach.min(100), b.cut_soft.min(100));
+            if b.colour().is_none() {
+                b.cut.clear();
+            }
         }
         for list in [&mut self.added_games, &mut self.ignored_apps] {
             for n in list.iter_mut() {
@@ -348,7 +383,7 @@ mod tests {
     #[test]
     fn sources_are_kept_sane_and_survive_saving() {
         let image = |file: &str| Feed::Image { file: file.into(), name: "Logo".into() };
-        let layer = |id, feed: Feed, x: f64, w: f64| Layer { key: id, on: true, x, y: 0.0, w, h: 0.2, input: Input { feed, sound: String::new(), volume: 900 } };
+        let layer = |id, feed: Feed, x: f64, w: f64| Layer { key: id, on: true, x, y: 0.0, w, h: 0.2, blend: Blend { clear: 400, cut: "#00ff00".into(), cut_reach: 30, cut_soft: 101 }, input: Input { feed, sound: String::new(), volume: 900 } };
         let card = Feed::Device { id: r"\\?\usb#1".into(), name: "Card".into() };
         let s = Settings {
             main: Some(Input { feed: card.clone(), sound: "in".into(), volume: 80 }),
@@ -358,12 +393,30 @@ mod tests {
         .sanitized();
         assert_eq!(s.layers.iter().map(|l| l.key).collect::<Vec<_>>(), [1, 2]);
         assert_eq!((s.layers[0].x, s.layers[0].input.volume, s.layers[1].w), (0.5, 200, 0.04));
+        assert_eq!(s.layers[0].blend, Blend { clear: 95, cut: "#00ff00".into(), cut_reach: 30, cut_soft: 100 });
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
         let only_image = Settings { main: Some(Input { feed: image("layer-1.png"), sound: String::new(), volume: 100 }), ..Default::default() };
         assert_eq!(only_image.sanitized().main, None);
         let many = Settings { layers: (0..20).map(|i| layer(i, image("layer-5.png"), 0.0, 0.2)).collect(), ..Default::default() };
         assert_eq!(many.sanitized().layers.len(), MOST_LAYERS);
+    }
+
+    #[test]
+    fn a_layer_from_an_older_version_stays_solid() {
+        let text = r#"{"layers":[{"key":1,"on":true,"x":0.1,"y":0.1,"w":0.2,"h":0.2,"kind":"image","file":"layer-1.png","name":"Logo","sound":"","volume":100}]}"#;
+        let s = serde_json::from_str::<Settings>(text).unwrap().sanitized();
+        assert_eq!(s.layers.len(), 1);
+        assert!(s.layers[0].blend.is_plain());
+    }
+
+    #[test]
+    fn only_real_colours_are_cut_out() {
+        let colour = |c: &str| Blend { cut: c.into(), ..Default::default() }.colour();
+        assert_eq!(colour("#ff0080"), Some([1.0, 0.0, 128.0 / 255.0]));
+        for bad in ["", "green", "#12345", "#1234567", "#+12345", "#ééé"] {
+            assert_eq!(colour(bad), None, "{bad}");
+        }
     }
 
     #[test]

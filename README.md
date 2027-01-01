@@ -13,6 +13,9 @@ Press **Sources** at the top of the window.
 - **Main picture**: your game (found by itself, as in Clippy), or a capture card, camera, window or monitor.
 - **On top**: up to 8 capture cards, cameras, windows, monitors or images. Drag to move, pull a corner to resize, pull a
   side to crop. Hold Alt to stop it snapping. Arrow keys move, Shift and arrow keys resize, Delete removes.
+- **Transparency** makes any of them see-through. **Remove background** leaves one colour out: the white around a logo, a
+  green screen, or a plain window background. It finds the colour by itself for images and cameras, or press **Pick
+  colour** and click it. PNGs keep the see-through parts they already have.
 - Changes show up in the recording straight away, without losing the replay or stopping a recording.
 - A source that's unplugged or closed is left out, and comes back by itself.
 - Cards, windows and the main picture can have sound, each with its own volume.

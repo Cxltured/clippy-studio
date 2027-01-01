@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn nothing_is_heard_twice() {
-        let layer = |id, on, feed: Feed, sound: &str| Layer { key: id, on, x: 0.0, y: 0.0, w: 0.2, h: 0.2, input: Input { feed, sound: sound.into(), volume: 70 } };
+        let layer = |id, on, feed: Feed, sound: &str| Layer { key: id, on, x: 0.0, y: 0.0, w: 0.2, h: 0.2, blend: Default::default(), input: Input { feed, sound: sound.into(), volume: 70 } };
         let card = |id: &str| Feed::Device { id: id.into(), name: "Card".into() };
         let chat = Feed::Window { exe: "chat.exe".into(), title: "Chat".into() };
         let s = Settings {

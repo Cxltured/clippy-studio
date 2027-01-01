@@ -32,9 +32,11 @@ fn main() {
     let mut settings = Settings { mic: false, game_audio: false, ..Default::default() };
     // CLIPPY_LAYERS: a folder with layer-1.bmp. Adds that image, and the stand-in card when CLIPPY_FAKE_CARD names its video.
     if let Some(dir) = std::env::var_os("CLIPPY_LAYERS") {
-        use clippy_core::settings::{Feed, Input, Layer};
+        use clippy_core::settings::{Blend, Feed, Input, Layer};
+        // CLIPPY_CUT: a colour to cut out of both.
+        let blend = std::env::var("CLIPPY_CUT").map(|cut| Blend { clear: 20, cut, cut_reach: 20, cut_soft: 20 }).unwrap_or_default();
         clippy_core::capture::compose::set_folder(std::path::Path::new(&dir));
-        let mut add = |key, x, feed| settings.layers.push(Layer { key, on: true, x, y: 0.7, w: 0.28, h: 0.28, input: Input { feed, sound: String::new(), volume: 100 } });
+        let mut add = |key, x, feed| settings.layers.push(Layer { key, on: true, x, y: 0.7, w: 0.28, h: 0.28, blend: blend.clone(), input: Input { feed, sound: String::new(), volume: 100 } });
         add(1, 0.02, Feed::Image { file: "layer-1.bmp".into(), name: "Logo".into() });
         #[cfg(feature = "fake-device")]
         if let Some(card) = std::env::var_os("CLIPPY_FAKE_CARD") {
