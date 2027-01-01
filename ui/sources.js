@@ -1,0 +1,310 @@
+// The Sources screen: the frame as it will be recorded, with everything on top of it in boxes you can drag and resize.
+import { $, app, call, el, note, paint, tryCall } from './api.js';
+import { redraw } from './main.js';
+
+const box = $('sources'), frame = $('frame'), side = $('sources-side');
+const MOST = 8, SMALLEST = 0.04, SNAP = 0.012;
+let found = { devices: [], windows: [], monitors: [], sounds: [] };
+let chosen = null, adding = false, looking = 0;
+const plates = new Map(); // layer id, or 'main' -> its box
+
+const layers = () => app.settings.layers;
+const named = s => s.kind === 'window' ? s.title || s.exe : s.kind === 'monitor' ? s.name.split(',')[0] : s.name;
+const what = s => ({ device: 'Card or camera', window: 'Window', monitor: 'Monitor', image: 'Image' })[s.kind];
+
+export async function openSources() {
+  found = await call('sources');
+  chosen = null; adding = false;
+  draw();
+  box.showModal();
+  look();
+}
+function close() {
+  box.close();
+  looking++;
+  plates.clear();
+  frame.replaceChildren();
+}
+box.addEventListener('cancel', e => { e.preventDefault(); if (adding) { adding = false; drawSide(); } else close(); });
+$('open-sources').onclick = openSources;
+
+// One change at a time, so a quick second one can't undo the first.
+let queue = Promise.resolve();
+function save(part) {
+  Object.assign(app.settings, part);
+  return queue = queue.then(async () => {
+    const r = await tryCall('apply_settings', { settings: app.settings });
+    if (!r) return;
+    // Places are kept as they are on screen; the recorder rounds to the same spot.
+    if (!dragging) app.settings = r[0];
+    redraw();
+  });
+}
+const change = (id, part) => save({ layers: layers().map(l => l.key === id ? { ...l, ...part } : l) });
+
+// ---- The frame
+function draw() { drawFrame(); drawSide(); }
+
+function plate(key, s) {
+  let p = plates.get(key);
+  const is = s ? `${s.kind}|${s.id ?? ''}|${s.file ?? ''}|${s.exe ?? ''}` : 'game';
+  if (p?.is === is) return p;
+  p?.remove();
+  p = el('div.plate');
+  p.is = is;
+  plates.set(key, p);
+  if (s?.kind === 'device') p.append(el('canvas'), el('span'));
+  else if (s?.kind === 'image') { p.append(el('img', { alt: '', draggable: false })); picture(p, s.file); }
+  else p.append(el('span'));
+  return p;
+}
+
+async function picture(p, file) {
+  // It can only be shown once it's saved as a source.
+  await queue;
+  try {
+    const url = URL.createObjectURL(new Blob([await call('layer_image', { file })]));
+    const img = p.querySelector('img');
+    img.onload = img.onerror = () => URL.revokeObjectURL(url);
+    img.src = url;
+  } catch (e) { note(e, true); }
+}
+
+function put(p, l) {
+  p.style.left = `${l.x * 100}%`; p.style.top = `${l.y * 100}%`;
+  p.style.width = `${l.w * 100}%`; p.style.height = `${l.h * 100}%`;
+}
+
+function drawFrame() {
+  const { main } = app.settings;
+  const back = plate('main', main);
+  back.classList.add('back');
+  if (main?.kind !== 'device') back.querySelector('span').textContent = main ? named(main) : 'Your game';
+  const boxes = layers().map(l => {
+    const p = plate(l.key, l);
+    const label = p.querySelector('span');
+    if (label && l.kind !== 'device') label.textContent = named(l);
+    p.classList.toggle('chosen', l.key === chosen);
+    p.hidden = !l.on;
+    Object.assign(p, { tabIndex: 0, ariaLabel: `${named(l)}. Arrow keys move it, Shift and arrow keys resize it, Delete removes it` });
+    p.setAttribute('role', 'group');
+    p.querySelectorAll('i').forEach(h => h.remove());
+    if (l.key === chosen) {
+      const ends = l.kind === 'image' ? ['nw', 'ne', 'sw', 'se'] : ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'];
+      p.append(...ends.map(k => { const h = el(`i.${k}`); h.dataset.k = k; return h; }));
+    }
+    p.onpointerdown = e => grab(e, l.key);
+    p.onkeydown = e => keys(e, l.key);
+    p.onfocus = () => choose(l.key);
+    put(p, l);
+    return p;
+  });
+  const keep = new Set(['main', ...layers().map(l => l.key)]);
+  for (const [k, p] of plates) if (!keep.has(k)) { p.remove(); plates.delete(k); }
+  // Only touch the page when the order changed, so a box keeps its focus.
+  const want = [back, ...boxes];
+  if (want.length !== frame.children.length || want.some((p, i) => frame.children[i] !== p)) frame.replaceChildren(...want);
+}
+
+frame.onpointerdown = e => { if (e.target === frame || e.target.closest('.back')) choose(null); };
+function choose(id) {
+  if (chosen === id) return;
+  chosen = id; adding = false;
+  draw();
+}
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+/** Pulls an edge onto the frame's edges and middle when it's close. */
+const snap = (v, size = 0) => {
+  for (const line of [0, .5, 1]) for (const edge of [0, size / 2, size]) if (Math.abs(v + edge - line) < SNAP) return line - edge;
+  return v;
+};
+
+/** Where a box ends up when the handle `k` is pulled by dx, dy. Corners keep its shape, sides change it. */
+export function stretch(l, k, dx, dy) {
+  let { x, y, w, h } = l;
+  const right = x + w, bottom = y + h;
+  if (k.length === 2) {
+    const grow = Math.max((k.includes('e') ? dx : -dx) / w, (k.includes('s') ? dy : -dy) / h) + 1;
+    const room = Math.min((k.includes('e') ? 1 - x : right) / w, (k.includes('s') ? 1 - y : bottom) / h);
+    const g = Math.min(Math.max(grow, SMALLEST / Math.min(w, h)), room);
+    w *= g; h *= g;
+    if (k.includes('w')) x = right - w;
+    if (k.includes('n')) y = bottom - h;
+  } else if (k === 'e') w = clamp(snap(x + w + dx) - x, SMALLEST, 1 - x);
+  else if (k === 's') h = clamp(snap(y + h + dy) - y, SMALLEST, 1 - y);
+  else if (k === 'w') { x = clamp(snap(x + dx), 0, right - SMALLEST); w = right - x; }
+  else if (k === 'n') { y = clamp(snap(y + dy), 0, bottom - SMALLEST); h = bottom - y; }
+  return { x, y, w, h };
+}
+const slide = (l, dx, dy, pull) => ({ x: clamp(pull ? snap(l.x + dx, l.w) : l.x + dx, 0, 1 - l.w), y: clamp(pull ? snap(l.y + dy, l.h) : l.y + dy, 0, 1 - l.h) });
+
+let dragging = false;
+function grab(e, id) {
+  if (e.button) return;
+  e.preventDefault();
+  const k = e.target.dataset?.k;
+  choose(id);
+  const p = plates.get(id), from = { ...layers().find(l => l.key === id) }, r = frame.getBoundingClientRect();
+  p.focus({ preventScroll: true });
+  let now = null;
+  dragging = true;
+  p.setPointerCapture(e.pointerId);
+  p.onpointermove = m => {
+    const dx = (m.clientX - e.clientX) / r.width, dy = (m.clientY - e.clientY) / r.height;
+    if (!now && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 3) return;
+    now = k ? stretch(from, k, dx, dy) : slide(from, dx, dy, !m.altKey);
+    put(p, { ...from, ...now });
+  };
+  p.onpointerup = p.onpointercancel = () => {
+    p.onpointermove = p.onpointerup = p.onpointercancel = null;
+    dragging = false;
+    if (now) change(id, now);
+  };
+}
+
+function keys(e, id) {
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (e.key === 'Delete') { e.preventDefault(); return remove(id); }
+  if (!d) return;
+  e.preventDefault();
+  const l = layers().find(l => l.key === id), step = .01;
+  const next = e.shiftKey ? stretch(l, 'se', (d[0] + d[1]) * step, (d[0] + d[1]) * step * l.h / l.w) : slide(l, d[0] * step, d[1] * step, false);
+  put(plates.get(id), { ...l, ...next });
+  change(id, next);
+}
+
+/** Fetches small live pictures of cards and cameras while this screen is open and in front. */
+async function look() {
+  const me = ++looking, troubled = new Map();
+  while (looking === me && box.open) {
+    const all = [['main', app.settings.main], ...layers().filter(l => l.on).map(l => [l.key, l])].filter(([, s]) => s?.kind === 'device');
+    if (!document.hidden) await Promise.all([...new Set(all.map(([, s]) => s.id))].map(async id => {
+      const same = all.filter(([, s]) => s.id === id), spots = () => same.map(([k]) => plates.get(k)).filter(Boolean);
+      const say = t => spots().forEach(p => { p.querySelector('span').textContent = t; p.classList.toggle('dark', !!t); });
+      try {
+        const buf = await call('device_look', { id, name: same[0][1].name });
+        if (looking !== me) return;
+        if (!buf.byteLength) { if (!troubled.has(id)) { troubled.set(id, 1); say(`Opening ${same[0][1].name}`); } return; }
+        const [w, h] = new Uint32Array(buf.slice(0, 8)), data = new ImageData(new Uint8ClampedArray(buf, 8), w, h);
+        for (const p of spots()) {
+          const c = p.querySelector('canvas');
+          if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+          c.getContext('2d').putImageData(data, 0, 0);
+        }
+        troubled.set(id, 0);
+        say('');
+      } catch (e) { troubled.set(id, 2); say(String(e)); }
+    }));
+    await new Promise(r => setTimeout(r, all.length ? 66 : 400));
+  }
+}
+
+// ---- The list beside it
+const link = (text, onclick) => el('button.link', { onclick }, text);
+
+function drawSide() {
+  const top = el('div.side-top', {}, el('h2', {}, 'Sources'), el('button.icon', { ariaLabel: 'Back to clips', onclick: close, innerHTML: '<svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>' }));
+  side.replaceChildren(top, ...(adding ? addList() : [onTop(), mainPicture()]));
+}
+
+function onTop() {
+  const list = [...layers()].reverse();
+  const full = layers().length >= MOST;
+  return el('section', {}, el('h3', {}, 'On top'),
+    list.length ? el('ul.stack', {}, ...list.map(row)) : el('p.meta', {}, 'Put a capture card, webcam, window or image over your game. Drag it where you want it.'),
+    el('button.btn.wide', { onclick: () => startAdding('layer'), disabled: full }, full ? `${MOST} is the most` : 'Add a source'));
+}
+
+function row(l) {
+  const on = el('input.switch', { type: 'checkbox', checked: l.on, ariaLabel: `Show ${named(l)}` });
+  on.onchange = async () => { await change(l.key, { on: on.checked }); drawFrame(); };
+  const head = el('button.name-of', { ariaExpanded: String(l.key === chosen), onclick: () => choose(l.key === chosen ? null : l.key) }, el('strong', {}, named(l)), el('small', {}, what(l)));
+  const item = el('li' + (l.key === chosen ? '.chosen' : ''), {}, el('div.stack-head', {}, head, on));
+  if (l.key !== chosen) return item;
+  const i = layers().indexOf(l);
+  const shift = by => { const a = [...layers()]; a.splice(i, 1); a.splice(i + by, 0, l); save({ layers: a }); draw(); };
+  const fit = l.kind === 'image' ? null : link('Fill frame', () => { change(l.key, { x: 0, y: 0, w: 1, h: 1 }); draw(); });
+  item.append(...sound(l, part => change(l.key, part)), el('div.links', {}, i < layers().length - 1 ? link('Forward', () => shift(1)) : null, i ? link('Back', () => shift(-1)) : null, fit, link('Remove', () => remove(l.key))));
+  return item;
+}
+
+function remove(id) {
+  const was = layers(), gone = was.find(l => l.key === id);
+  if (!gone) return;
+  chosen = null;
+  save({ layers: was.filter(l => l.key !== id) });
+  draw();
+  note(`${named(gone)} removed`, false, ['Undo', () => { if (layers().length < MOST) save({ layers: [...layers(), gone] }); draw(); }]);
+}
+
+/** The sound choice and volume for a source that can have sound. */
+function sound(s, set) {
+  if (s.kind === 'image' || (s.kind === 'monitor' && s !== app.settings.main)) return [];
+  let pick;
+  if (s.kind === 'device') {
+    const gone = s.sound && !found.sounds.some(([id]) => id === s.sound);
+    pick = el('select', { ariaLabel: `Sound for ${named(s)}` }, el('option', { value: '' }, 'No sound'), ...found.sounds.map(([id, n]) => el('option', { value: id }, n)), ...(gone ? [el('option', { value: s.sound }, 'Not connected')] : []));
+    pick.value = s.sound;
+  } else {
+    pick = el('select', { ariaLabel: `Sound for ${named(s)}` }, el('option', { value: '' }, 'No sound'), el('option', { value: 'on' }, s.kind === 'monitor' ? 'Everything you hear' : 'This program'));
+    pick.value = s.sound ? 'on' : '';
+  }
+  const out = el('output', {}, `${s.volume}%`);
+  const vol = el('input', { type: 'range', min: 0, max: 200, step: 5, value: s.volume, ariaLabel: `Volume of ${named(s)}` });
+  const level = el('div.level', { hidden: !s.sound }, vol, out);
+  vol.oninput = () => { out.textContent = `${vol.value}%`; paint(vol); };
+  vol.onchange = () => set({ volume: +vol.value });
+  paint(vol);
+  pick.onchange = () => { level.hidden = !pick.value; set({ sound: pick.value }); };
+  return [pick, level];
+}
+
+function mainPicture() {
+  const m = app.settings.main, set = part => save({ main: { ...app.settings.main, ...part } });
+  const now = el('div.links', {}, link('Change', () => startAdding('main')), m ? link('Back to games', async () => { await save({ main: null }); draw(); }) : null);
+  return el('section', {}, el('h3', {}, 'Main picture'), el('p', {}, el('strong', {}, m ? named(m) : 'Your game')),
+    el('p.meta', {}, m ? 'Kept ready to clip while it\'s connected, instead of your games.' : 'Whichever game you open. You can use a capture card, window or monitor instead.'),
+    ...(m ? sound(m, set) : []), now);
+}
+
+async function startAdding(to) {
+  adding = to;
+  drawSide();
+  found = await call('sources');
+  if (adding) drawSide();
+}
+
+function addList() {
+  const main = adding === 'main';
+  const choice = (name, sub, s) => el('button.choice', { onclick: () => add(s) }, el('strong', {}, name), sub ? el('small', {}, sub) : null);
+  const group = (title, items, none) => items.length || none ? el('section', {}, el('h3', {}, title), ...(items.length ? items : [el('p.meta', {}, none)])) : null;
+  return [
+    el('div.links', {}, link(main ? 'Keep the main picture as it is' : 'Back to your sources', () => { adding = false; drawSide(); })),
+    group('Capture cards and cameras', found.devices.map(([id, name, sound, wanted]) => choice(name, '', { kind: 'device', id, name, sound: main && sound || wanted ? sound : '' })), 'None found. Plug one in, and it shows up here.'),
+    main ? null : group('Image', [el('button.choice', { onclick: addImage }, el('strong', {}, 'Choose an image'), el('small', {}, 'PNGs keep their see-through parts'))]),
+    group('Windows', found.windows.map(([exe, title]) => choice(title, exe, { kind: 'window', exe, title, sound: main ? 'on' : '' }))),
+    group('Monitors', found.monitors.map(([id, name]) => choice(name, '', { kind: 'monitor', id, name, sound: main ? 'on' : '' }))),
+  ].filter(Boolean);
+}
+
+async function add(s, shape = 1) {
+  const source = { sound: '', volume: 100, ...s };
+  if (adding === 'main') {
+    adding = false;
+    save({ main: source });
+    return draw();
+  }
+  // A quarter of the frame, in the first corner that's free. `shape` is its width over its height, against the frame's own.
+  const w = Math.min(.28, .5 * shape), h = w / shape, gap = .02;
+  const spots = [[1 - w - gap, 1 - h - gap * 16 / 9], [gap, 1 - h - gap * 16 / 9], [1 - w - gap, gap * 16 / 9], [gap, gap * 16 / 9]];
+  const [x, y] = spots.find(([a, b]) => !layers().some(l => Math.abs(l.x + l.w / 2 - a - w / 2) < .1 && Math.abs(l.y + l.h / 2 - b - h / 2) < .1)) ?? [.5 - w / 2, .5 - h / 2];
+  chosen = Date.now(); adding = false;
+  save({ layers: [...layers(), { key: chosen, on: true, x, y, w, h, ...source }] });
+  draw();
+}
+
+async function addImage() {
+  const r = await tryCall('add_image');
+  if (r) add({ kind: 'image', file: r[0], name: r[1] }, r[2] / r[3] * 9 / 16);
+}

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clippy Studio</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<div id="wall" class="wall" aria-hidden="true"></div>
+<header class="bar" data-tauri-drag-region>
+  <svg class="mark" viewBox="0 0 24 30" aria-hidden="true"><path d="M8 18V8.5a3.2 3.2 0 0 1 6.4 0V20a5.6 5.6 0 0 1-11.2 0V9a8.6 8.6 0 0 1 17.2 0v9.5" /></svg>
+  <span class="name" data-tauri-drag-region>Clippy Studio</span>
+  <button id="theme" class="bar-btn sq" aria-label="Switch between dark and light"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/></svg></button>
+  <button id="open-sources" class="bar-btn">Sources</button>
+  <button id="open-settings" class="bar-btn">Settings</button>
+  <div class="win">
+    <button id="win-min" aria-label="Minimise"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+    <button id="win-max" aria-label="Maximise"><svg viewBox="0 0 12 12"><path d="M2.5 2.5h7v7h-7z"/></svg></button>
+    <button id="win-close" aria-label="Close window. Clippy keeps running in the tray"><svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7m0-7-7 7"/></svg></button>
+  </div>
+</header>
+
+<div class="page">
+  <section class="live" aria-label="Capture">
+    <div class="live-head">
+      <div>
+        <h1 id="live-title">Waiting for a game</h1>
+        <p id="live-sub"></p>
+      </div>
+      <div class="live-actions">
+        <button id="save" class="btn primary"><span>Save clip</span><kbd id="save-key"></kbd></button>
+        <button id="record" class="btn"><i class="dot"></i><span id="record-label">Record</span><kbd id="record-key"></kbd></button>
+        <button id="desktop" class="btn"><i class="dot"></i><span id="desktop-label">Record desktop</span><kbd id="desktop-key"></kbd></button>
+      </div>
+    </div>
+    <div class="tape" id="tape" aria-hidden="true">
+      <div class="tape-fill" id="tape-fill"></div>
+      <div class="tape-ticks" id="tape-ticks"></div>
+      <div class="tape-labels" id="tape-labels"></div>
+    </div>
+    <ul id="warnings" class="warnings" role="status"></ul>
+  </section>
+
+  <main>
+    <div class="shelf-head">
+      <h2 id="shelf-title">Clips</h2>
+      <div id="filters" class="filters" role="group" aria-label="Show"></div>
+      <button id="storage" class="storage" title="Change the storage limit"><span id="storage-text"></span><span class="meter"><i id="storage-fill"></i></span></button>
+    </div>
+    <div id="bin" class="bin" hidden></div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty" hidden>
+      <h3>No clips yet</h3>
+      <p id="empty-text"></p>
+    </div>
+  </main>
+</div>
+
+<dialog id="player" class="player" aria-label="Clip">
+  <div class="stage"><video id="video" playsinline></video><button id="big-play" class="big-play" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button></div>
+  <div class="cut">
+    <div class="cut-row">
+      <button id="play" class="icon" aria-label="Play"><svg viewBox="0 0 24 24"><path id="play-icon" d="M8 5v14l11-7z"/></svg></button>
+      <span class="time" id="time"></span>
+      <span class="cut-len" id="cut-len"></span>
+      <label class="vol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM16.5 8.5a5 5 0 0 1 0 7"/></svg><input id="volume" type="range" min="0" max="1" step="0.01" aria-label="Volume"></label>
+    </div>
+    <div class="ruler" id="ruler">
+      <div class="ruler-ticks" id="ruler-ticks"></div>
+      <div class="ruler-keep" id="ruler-keep"></div>
+      <div class="handle" id="h-start" role="slider" tabindex="0" aria-label="Clip start"></div>
+      <div class="handle end" id="h-end" role="slider" tabindex="0" aria-label="Clip end"></div>
+      <div class="needle" id="needle"></div>
+    </div>
+  </div>
+  <aside class="side">
+    <button id="player-close" class="icon close" aria-label="Back to clips"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    <label class="field title"><span class="sr">Clip name</span><input id="clip-name" spellcheck="false" maxlength="80"></label>
+    <p id="clip-meta" class="meta"></p>
+    <div class="discord">
+      <h3>Send to Discord</h3>
+      <div class="seg" id="sizes" role="radiogroup" aria-label="Upload limit"></div>
+      <p id="size-note" class="meta"></p>
+      <button id="share" class="btn primary wide"><i class="load"></i><span id="share-label">Copy for Discord</span></button>
+      <button id="share-cancel" class="link" hidden>Cancel</button>
+    </div>
+    <div class="actions">
+      <button id="save-trim" class="btn wide">Save trim as a new clip</button>
+      <button id="star" class="btn wide" aria-pressed="false"></button>
+      <button id="reveal" class="btn wide">Show in folder</button>
+      <button id="delete" class="btn wide danger">Delete clip</button>
+    </div>
+  </aside>
+</dialog>
+
+<dialog id="sources" class="player" aria-label="Sources">
+  <div class="frame-room"><div id="frame" class="frame" role="group" aria-label="The picture as it will be recorded"></div></div>
+  <aside id="sources-side" class="side"></aside>
+</dialog>
+
+<dialog id="settings" class="sheet" aria-label="Settings"><div class="sheet-in" id="settings-body"></div></dialog>
+<div id="notes" class="notes" role="status" aria-live="polite"></div>
+</body>
+</html>

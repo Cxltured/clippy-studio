@@ -1,0 +1,24 @@
+[package]
+name = "clippy-app"
+version = "0.1.0"
+description = "Clippy Studio"
+edition = "2021"
+
+[[bin]]
+name = "ClippyStudio"
+path = "src/main.rs"
+
+[features]
+# For testing without a capture card: CLIPPY_FAKE_CARD names a video file that plays the part of one.
+fake-device = ["clippy-core/fake-device"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+clippy-core = { path = "../core" }
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
