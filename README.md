@@ -27,7 +27,7 @@ Press **Sources** at the top of the window.
 Sources are only put into the clip. Nothing is drawn on the game's screen.
 
 ### Capture cards
-- **Not tested with a real capture card or webcam yet**, only with a stand-in. If yours doesn't work, please
+- **Tested and working with a real capture card.** If yours doesn't work, please
   [open an issue](https://github.com/Cxltured/clippy-studio/issues) with its name.
 - Works with cards and webcams that Windows shows as a camera (plug and play, "UVC"). Cards that only work in their
   maker's own program won't show up.
