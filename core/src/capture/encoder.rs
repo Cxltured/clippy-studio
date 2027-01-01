@@ -2,9 +2,10 @@
 #![allow(non_upper_case_globals)]
 use super::d3d::Gpu;
 use crate::ring::{Packet, SECOND};
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::{Interface, Result, GUID};
 use windows::Win32::Foundation::E_FAIL;
@@ -13,7 +14,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
-/// Pictures handed to the encoder and not finished yet. The texture pool must be larger than this.
+/// Pictures waiting for the encoder or in it. The texture pool must be larger than this.
 pub const MAX_IN_FLIGHT: i32 = 6;
 
 pub fn set_size(t: &IMFMediaType, key: &GUID, a: u32, b: u32) -> Result<()> {
@@ -48,7 +49,7 @@ pub fn h264_type(w: u32, h: u32, fps: u32, bitrate: u32) -> Result<IMFMediaType>
 
 pub struct Encoder {
     mft: IMFTransform,
-    credits: Arc<AtomicI32>,
+    line: Arc<Mutex<Line>>,
     in_flight: Arc<AtomicI32>,
     thread: Option<JoinHandle<()>>,
 }
@@ -56,6 +57,27 @@ pub struct Encoder {
 /// Lets the reader thread own the interface. Media Foundation transforms are free-threaded.
 struct Shared(IMFTransform);
 unsafe impl Send for Shared {}
+
+/// Finished pictures in the order they go in. Encoders often take one at a time and only ask for the next when it's done,
+/// so while a heavy game keeps the graphics card busy, drawing the next picture has to overlap with encoding the last one.
+#[derive(Default)]
+struct Line {
+    waiting: VecDeque<IMFSample>,
+    /// How many the encoder has asked for and not been given.
+    asked: u32,
+    failed: Option<windows::core::Error>,
+}
+unsafe impl Send for Line {}
+
+impl Line {
+    fn feed(&mut self, mft: &IMFTransform) {
+        while self.asked > 0 && self.failed.is_none() {
+            let Some(s) = self.waiting.pop_front() else { break };
+            self.asked -= 1;
+            self.failed = unsafe { mft.ProcessInput(0, &s, 0) }.err();
+        }
+    }
+}
 
 impl Encoder {
     pub fn new(gpu: &Gpu, w: u32, h: u32, fps: u32, bitrate: u32, on_packet: impl FnMut(Packet) + Send + 'static) -> Result<Self> {
@@ -97,8 +119,8 @@ impl Encoder {
     }
 
     fn run(mft: IMFTransform, mut on_packet: impl FnMut(Packet) + Send + 'static) -> Result<Self> {
-        let (credits, in_flight) = (Arc::new(AtomicI32::new(0)), Arc::new(AtomicI32::new(0)));
-        let (c, f, shared) = (credits.clone(), in_flight.clone(), Shared(mft.clone()));
+        let (line, in_flight) = (Arc::new(Mutex::new(Line::default())), Arc::new(AtomicI32::new(0)));
+        let (l, f, shared) = (line.clone(), in_flight.clone(), Shared(mft.clone()));
         let thread = std::thread::Builder::new().name("clippy-encoder".into()).spawn(move || {
             super::init_thread();
             let shared = shared;
@@ -108,7 +130,9 @@ impl Encoder {
             while let Ok(ev) = unsafe { events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) } {
                 match unsafe { ev.GetType() }.map(|t| MF_EVENT_TYPE(t as i32)) {
                     Ok(METransformNeedInput) => {
-                        c.fetch_add(1, Ordering::AcqRel);
+                        let mut l = l.lock().unwrap();
+                        l.asked += 1;
+                        l.feed(mft);
                     }
                     Ok(METransformHaveOutput) => {
                         if let Ok(Some(p)) = unsafe { pull(mft) } {
@@ -120,15 +144,23 @@ impl Encoder {
                 }
             }
         });
-        Ok(Self { mft, credits, in_flight, thread: thread.ok() })
+        Ok(Self { mft, line, in_flight, thread: thread.ok() })
     }
 
     pub fn ready(&self) -> bool {
-        self.credits.load(Ordering::Acquire) > 0 && self.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT
+        self.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT
     }
 
     /// Pushes out the last few pictures. Call when there is no more input.
     pub fn finish(&self) {
+        for _ in 0..400 {
+            let l = self.line.lock().unwrap();
+            if l.waiting.is_empty() || l.failed.is_some() {
+                break;
+            }
+            drop(l);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
@@ -144,9 +176,11 @@ impl Encoder {
     pub fn submit(&self, tex: &ID3D11Texture2D, pts: i64, dur: i64) -> Result<()> {
         unsafe {
             let sample = texture_sample(tex, pts, dur)?;
-            self.credits.fetch_sub(1, Ordering::AcqRel);
             self.in_flight.fetch_add(1, Ordering::AcqRel);
-            self.mft.ProcessInput(0, &sample, 0)
+            let mut l = self.line.lock().unwrap();
+            l.waiting.push_back(sample);
+            l.feed(&self.mft);
+            l.failed.clone().map_or(Ok(()), Err)
         }
     }
 }
