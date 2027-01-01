@@ -25,6 +25,9 @@ a webcam. Public Clippy stays simple.
 - Every layer can be made see-through, and can leave out one background colour (1.1.0). The colour is guessed from the
   picture's edge, or picked with the browser's own eyedropper. Finding a person without a plain background behind them would
   need an AI model running during games, so it isn't done.
+- Sources that run late (1.2.0): each card, camera or window has a delay in ms, 0 to 1000, and everything else is held back to
+  match, sound included. It's measured by flashing Clippy's own window for the card to see. A card's delay can't be read from
+  the card itself: the time it loses inside isn't reported anywhere.
 - Layers also show on desktop recordings.
 - **Sources screen:** the frame with boxes to drag and resize, and the list beside it. Cards, cameras and images show live.
   Games, windows and monitors show as named plates.
@@ -36,7 +39,9 @@ a webcam. Public Clippy stays simple.
 - `capture/compose.rs`: each layer is scaled into its own small picture only when it changes, then copied onto the frame.
   Images, and layers with transparency or a colour left out, are blended by a tiny shader instead. `ui/cutout.js` does the
   same sums for the Sources screen.
-- `settings.rs`: `main` and `layers`.
+- `capture/hold.rs` keeps pictures back on the graphics card, at the clip's size. `capture/delay.rs` works out a delay from
+  flashes; `device::Watch` films them. `Settings::holds` decides what waits for how long.
+- `settings.rs`: `main`, `layers`, `late` and `main_delay`.
 
 ## Limits
 - Cards must be plug and play (UVC) or have a Media Foundation driver. Old cards that only work in DirectShow aren't listed.

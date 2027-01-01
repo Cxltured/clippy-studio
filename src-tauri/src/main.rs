@@ -22,6 +22,8 @@ pub struct App {
     pub cancel: Mutex<Arc<AtomicBool>>,
     /// The background file chosen in Windows' file picker.
     pub picked: Mutex<Option<PathBuf>>,
+    /// The card whose delay is being measured.
+    pub watch: Mutex<Option<clippy_core::capture::device::Watch>>,
 }
 
 /// `None` follows Windows.
@@ -113,7 +115,7 @@ fn main() {
             commands::open_folder, commands::pick_folder, commands::plan, commands::share, commands::save_trim, commands::cancel_export,
             commands::limit_effect, commands::open_apps, commands::microphones, commands::monitors,
             commands::set_background, commands::pick_background, commands::picked_picture, commands::make_moving_background, commands::outline, commands::open_outline_settings,
-            commands::sources, commands::device_look, commands::add_image, commands::layer_image,
+            commands::sources, commands::device_look, commands::add_image, commands::layer_image, commands::watch_flashes, commands::measured_delay,
         ])
         .setup(move |app| {
             let dir = std::env::var_os("CLIPPY_DATA").map(PathBuf::from).map_or_else(|| app.path().app_data_dir(), Ok)?;
@@ -181,7 +183,7 @@ fn main() {
                     let _ = app.asset_protocol_scope().allow_directory(d, false);
                 }
             }
-            app.manage(App { engine, settings: Mutex::new(settings), settings_file, cancel: Default::default(), picked: Default::default() });
+            app.manage(App { engine, settings: Mutex::new(settings), settings_file, cancel: Default::default(), picked: Default::default(), watch: Default::default() });
             if !hidden {
                 open_window(app.handle());
             }

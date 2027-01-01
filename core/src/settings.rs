@@ -1,5 +1,6 @@
 use crate::hotkeys::Hotkey;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,15 @@ impl Feed {
             Feed::Device { name, .. } | Feed::Image { name, .. } => name.clone(),
             Feed::Window { exe, title } => if title.is_empty() { exe.clone() } else { title.chars().take(60).collect() },
             Feed::Monitor { name, .. } => name.split(',').next().unwrap_or("Monitor").into(),
+        }
+    }
+
+    /// What its delay is remembered by. Images and monitors have none.
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Feed::Device { id, .. } => Some(format!("device:{id}")),
+            Feed::Window { exe, .. } => Some(format!("window:{exe}")),
+            _ => None,
         }
     }
 
@@ -114,6 +124,19 @@ pub struct Layer {
 }
 
 pub const MOST_LAYERS: usize = 8;
+/// In ms. Every picture held back takes graphics memory.
+pub const MOST_DELAY: u32 = 1000;
+
+/// How long to hold each thing back, in ms, so it all lines up with whatever runs latest.
+#[derive(Debug, PartialEq)]
+pub struct Holds {
+    /// The main picture and its own sound.
+    pub main: u32,
+    /// What happens in the room right now: the microphone and friends' voices.
+    pub live: u32,
+    /// In the order of `Settings::layers`.
+    pub layers: Vec<u32>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,6 +145,10 @@ pub struct Settings {
     pub main: Option<Input>,
     /// Drawn in this order, so the last one is in front.
     pub layers: Vec<Layer>,
+    /// How late sources run, in ms, by `Feed::key`. Kept when a source is removed, so a card is only measured once.
+    pub late: BTreeMap<String, u32>,
+    /// Holds the main picture back this much more, in ms.
+    pub main_delay: u32,
     pub theme: Theme,
     /// Clippy's own switch: many people turn Windows' animations off for speed, not for comfort.
     pub animations: bool,
@@ -173,6 +200,8 @@ impl Default for Settings {
         Self {
             main: None,
             layers: vec![],
+            late: BTreeMap::new(),
+            main_delay: 0,
             theme: Theme::System,
             animations: true,
             background: 0,
@@ -288,6 +317,9 @@ impl Settings {
                 b.cut.clear();
             }
         }
+        self.main_delay = self.main_delay.min(MOST_DELAY);
+        self.late.retain(|_, ms| *ms > 0);
+        self.late.values_mut().for_each(|ms| *ms = (*ms).min(MOST_DELAY));
         for list in [&mut self.added_games, &mut self.ignored_apps] {
             for n in list.iter_mut() {
                 *n = n.trim().to_lowercase();
@@ -297,6 +329,16 @@ impl Settings {
             list.dedup();
         }
         self
+    }
+
+    /// `main` is the source being clipped, or `None` for a game or the desktop.
+    pub fn holds(&self, main: Option<&Feed>) -> Holds {
+        let late = |f: &Feed| f.key().and_then(|k| self.late.get(&k).copied()).unwrap_or(0);
+        let own = main.map_or(0, late);
+        let behind = self.layers.iter().filter(|l| l.on).map(|l| late(&l.input.feed)).fold(own, u32::max);
+        let live = (behind + self.main_delay).min(MOST_DELAY);
+        // Delaying the main picture by hand leaves the sources on top alone. The mic goes with what it talks about.
+        Holds { main: live.saturating_sub(own), live, layers: self.layers.iter().map(|l| behind - late(&l.input.feed).min(behind)).collect() }
     }
 
     pub fn is_light(&self) -> bool {
@@ -400,6 +442,24 @@ mod tests {
         assert_eq!(only_image.sanitized().main, None);
         let many = Settings { layers: (0..20).map(|i| layer(i, image("layer-5.png"), 0.0, 0.2)).collect(), ..Default::default() };
         assert_eq!(many.sanitized().layers.len(), MOST_LAYERS);
+    }
+
+    #[test]
+    fn everything_waits_for_the_latest_source() {
+        let card = Feed::Device { id: "card".into(), name: "Card".into() };
+        let cam = Feed::Device { id: "cam".into(), name: "Cam".into() };
+        let logo = Feed::Image { file: "layer-1.png".into(), name: "Logo".into() };
+        let layer = |key, on, feed: &Feed| Layer { key, on, x: 0.0, y: 0.0, w: 0.2, h: 0.2, blend: Blend::default(), input: Input { feed: feed.clone(), sound: String::new(), volume: 100 } };
+        let s = Settings { layers: vec![layer(1, true, &card), layer(2, true, &cam), layer(3, true, &logo)], late: [("device:card".to_string(), 120), ("device:cam".to_string(), 50)].into(), ..Default::default() };
+        assert_eq!(s.holds(None), Holds { main: 120, live: 120, layers: vec![0, 70, 120] }, "over a game");
+        assert_eq!(s.holds(Some(&card)), Holds { main: 0, live: 120, layers: vec![0, 70, 120] }, "the card is the main picture");
+        let by_hand = Settings { main_delay: 30, ..s.clone() };
+        assert_eq!(by_hand.holds(None), Holds { main: 150, live: 150, layers: vec![0, 70, 120] });
+        let hidden = Settings { layers: vec![layer(1, false, &card), layer(2, true, &cam)], ..s.clone() };
+        assert_eq!(hidden.holds(None), Holds { main: 50, live: 50, layers: vec![0, 0] }, "nothing waits for a hidden one");
+        assert_eq!(Settings::default().holds(None), Holds { main: 0, live: 0, layers: vec![] });
+        let wild = Settings { late: [("device:card".to_string(), 99_999), ("x".to_string(), 0)].into(), main_delay: 5000, ..s }.sanitized();
+        assert_eq!((wild.late.len(), wild.holds(None).main), (1, MOST_DELAY));
     }
 
     #[test]

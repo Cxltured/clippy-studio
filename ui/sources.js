@@ -6,7 +6,7 @@ import { redraw } from './main.js';
 const box = $('sources'), frame = $('frame'), side = $('sources-side');
 const MOST = 8, SMALLEST = 0.04, SNAP = 0.012;
 let found = { devices: [], windows: [], monitors: [], sounds: [] };
-let chosen = null, adding = false, looking = 0, picking = false;
+let chosen = null, adding = false, looking = 0, picking = false, measuring = null, flashing = false;
 const plates = new Map(); // layer id, or 'main' -> its box
 
 const layers = () => app.settings.layers;
@@ -26,7 +26,7 @@ function close() {
   plates.clear();
   frame.replaceChildren();
 }
-box.addEventListener('cancel', e => { e.preventDefault(); if (adding) { adding = false; drawSide(); } else close(); });
+box.addEventListener('cancel', e => { e.preventDefault(); if (flashing) flashing = false; else if (measuring) { measuring = null; drawSide(); } else if (adding) { adding = false; drawSide(); } else close(); });
 $('open-sources').onclick = openSources;
 
 // One change at a time, so a quick second one can't undo the first.
@@ -136,7 +136,7 @@ function drawFrame() {
 frame.onpointerdown = e => { if (e.target === frame || e.target.closest('.back')) choose(null); };
 function choose(id) {
   if (chosen === id) return;
-  chosen = id; adding = false;
+  chosen = id; adding = false; measuring = null;
   draw();
 }
 
@@ -228,7 +228,7 @@ const link = (text, onclick) => el('button.link', { onclick }, text);
 
 function drawSide() {
   const top = el('div.side-top', {}, el('h2', {}, 'Sources'), el('button.icon', { ariaLabel: 'Back to clips', onclick: close, innerHTML: '<svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>' }));
-  side.replaceChildren(top, ...(adding ? addList() : [onTop(), mainPicture()]));
+  side.replaceChildren(top, ...(measuring ? measureSteps() : adding ? addList() : [onTop(), mainPicture()]));
 }
 
 function onTop() {
@@ -248,7 +248,7 @@ function row(l) {
   const i = layers().indexOf(l);
   const shift = by => { const a = [...layers()]; a.splice(i, 1); a.splice(i + by, 0, l); save({ layers: a }); draw(); };
   const fit = l.kind === 'image' ? null : link('Fill frame', () => { change(l.key, { x: 0, y: 0, w: 1, h: 1 }); draw(); });
-  item.append(...looks(l), ...sound(l, part => change(l.key, part)), el('div.links', {}, i < layers().length - 1 ? link('Forward', () => shift(1)) : null, i ? link('Back', () => shift(-1)) : null, fit, link('Remove', () => remove(l.key))));
+  item.append(...looks(l), ...sound(l, part => change(l.key, part)), ...lateness(l), el('div.links', {}, i < layers().length - 1 ? link('Forward', () => shift(1)) : null, i ? link('Back', () => shift(-1)) : null, fit, link('Remove', () => remove(l.key))));
   return item;
 }
 
@@ -329,7 +329,78 @@ function mainPicture() {
   const now = el('div.links', {}, link('Change', () => startAdding('main')), m ? link('Back to games', async () => { await save({ main: null }); draw(); }) : null);
   return el('section', {}, el('h3', {}, 'Main picture'), el('p', {}, el('strong', {}, m ? named(m) : 'Your game')),
     el('p.meta', {}, m ? 'Kept ready to clip while it\'s connected, instead of your games.' : 'Whichever game you open. You can use a capture card, window or monitor instead.'),
-    ...(m ? sound(m, set) : []), now);
+    ...(m ? [...sound(m, set), ...lateness(m)] : []),
+    msDial('Extra delay', app.settings.main_delay, ms => { save({ main_delay: ms }); drawSide(); }), el('p.meta', {}, waiting()), now);
+}
+
+// ---- Delay. Everything else waits for the source that runs latest; Settings::holds in the recorder does the same sums.
+const MOST_DELAY = 1000;
+const delayKey = s => s?.kind === 'device' ? `device:${s.id}` : s?.kind === 'window' ? `window:${s.exe}` : null;
+const lateOf = s => app.settings.late[delayKey(s)] ?? 0;
+const setLate = (s, ms) => { save({ late: { ...app.settings.late, [delayKey(s)]: ms } }); drawSide(); };
+
+/** A slider and a box to type in, both in milliseconds. */
+function msDial(label, value, done) {
+  const n = el('input.ms', { type: 'number', min: 0, max: MOST_DELAY, step: 1, value, ariaLabel: `${label}, in milliseconds` });
+  const r = el('input', { type: 'range', min: 0, max: MOST_DELAY, step: 5, value, ariaLabel: label });
+  r.oninput = () => { n.value = r.value; paint(r); };
+  r.onchange = () => done(+r.value);
+  n.onchange = () => done(clamp(Math.round(+n.value) || 0, 0, MOST_DELAY));
+  paint(r);
+  return el('div.dial', {}, el('span', {}, label), el('span.ms-of', {}, n, 'ms'), r);
+}
+
+function lateness(s) {
+  if (!delayKey(s)) return [];
+  return [msDial('How late it is', lateOf(s), ms => setLate(s, ms)),
+    el('div.links', {}, s.kind === 'device' ? link('Measure it', () => { measuring = s; drawSide(); }) : null),
+  ].slice(0, s.kind === 'device' ? 2 : 1);
+}
+
+/** What the main picture waits for, and what that costs. */
+function waiting() {
+  const { main, main_delay, height, fps } = app.settings;
+  const all = [main, ...layers().filter(l => l.on)].filter(Boolean), last = all.reduce((a, s) => lateOf(s) > lateOf(a) ? s : a, null);
+  const held = Math.min(lateOf(last) + main_delay, MOST_DELAY) - lateOf(main);
+  if (held <= 0) return 'Holds the main picture, its sound and your mic back. Set how late a card is, and this happens by itself.';
+  const mb = Math.round(held / 1000 * fps * height * height * 16 / 9 * 1.5 / 1e6);
+  return `${main ? 'The main picture' : 'Your game'} waits ${held} ms${lateOf(last) > lateOf(main) ? ` for ${named(last)}` : ''}, and your mic with it. Takes about ${mb} MB of graphics memory.`;
+}
+
+function measureSteps() {
+  const s = measuring;
+  return [el('section', {}, el('h3', {}, `Measure ${named(s)}`),
+    el('p', {}, 'It has to see this screen for a moment:'),
+    el('p', {}, el('strong', {}, 'Capture card: '), 'plug it into this PC like a second monitor, then drag Clippy Studio onto that monitor.'),
+    el('p', {}, el('strong', {}, 'Camera: '), 'point it at this screen.'),
+    el('p.meta', {}, 'The answer is kept for this device, so you can plug your console back in afterwards.'),
+    el('p.meta', {}, 'This window flashes black and white for about 7 seconds. Don\'t use it if flashing lights can affect you. Esc stops it.'),
+    el('button.btn.wide', { onclick: () => measure(s) }, 'Start'),
+    el('div.links', {}, link('Back to your sources', () => { measuring = null; drawSide(); })))];
+}
+
+async function measure(s) {
+  const rest = ms => new Promise(r => setTimeout(r, ms)), drawn = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const sheet = el('div.flash'), seen = [];
+  const turn = async white => { sheet.classList.toggle('white', white); await drawn(); seen.push([Date.now(), white]); };
+  flashing = true;
+  await call('watch_flashes', { id: s.id, name: s.name });
+  box.append(sheet);
+  await turn(false);
+  await rest(500);
+  // Uneven gaps, so a late flash can't be mistaken for the next one. Never more than three changes a second.
+  for (let i = 0; i < 10 && flashing; i++) { await turn(i % 2 === 0); await rest(350 + Math.random() * 500); }
+  seen.push([Date.now(), false]);
+  sheet.remove();
+  if (!flashing) { call('measured_delay', { flashes: [] }).catch(() => {}); return; }
+  flashing = false;
+  note('Measuring…');
+  await rest(MOST_DELAY);
+  const ms = await tryCall('measured_delay', { flashes: seen });
+  if (ms == null) return;
+  measuring = null;
+  setLate(s, ms);
+  note(`${named(s)} is ${ms} ms late. Everything else now waits for it.`);
 }
 
 async function startAdding(to) {

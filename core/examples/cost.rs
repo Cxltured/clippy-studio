@@ -30,6 +30,8 @@ fn main() {
         }
     }
     let mut settings = Settings { mic: false, game_audio: false, ..Default::default() };
+    // CLIPPY_HOLD: ms to hold the main picture back.
+    settings.main_delay = std::env::var("CLIPPY_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // CLIPPY_LAYERS: a folder with layer-1.bmp. Adds that image, and the stand-in card when CLIPPY_FAKE_CARD names its video.
     if let Some(dir) = std::env::var_os("CLIPPY_LAYERS") {
         use clippy_core::settings::{Blend, Feed, Input, Layer};

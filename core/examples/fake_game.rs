@@ -1,5 +1,5 @@
 //! A stand-in game for testing: a moving bar, a frame counter and a quiet 440 Hz tone.
-//! fake_game [fullscreen|window] [seconds] [silent]
+//! fake_game [fullscreen|window] [seconds] [silent|beat]   beat: a white band and a beep, both for 100 ms each second
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -17,7 +17,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
 }
 
-fn tone() -> Vec<u8> {
+fn tone(beat: bool) -> Vec<u8> {
     let n = 48_000u32;
     let mut v = b"RIFF".to_vec();
     v.extend((36 + n * 2).to_le_bytes());
@@ -32,7 +32,8 @@ fn tone() -> Vec<u8> {
     v.extend(b"data");
     v.extend((n * 2).to_le_bytes());
     for i in 0..n {
-        v.extend((((i as f64 * 440.0 / 48_000.0 * std::f64::consts::TAU).sin() * 500.0) as i16).to_le_bytes());
+        let loud = if beat { if i < 4800 { 3000.0 } else { 0.0 } } else { 500.0 };
+        v.extend((((i as f64 * 440.0 / 48_000.0 * std::f64::consts::TAU).sin() * loud) as i16).to_le_bytes());
     }
     v
 }
@@ -41,7 +42,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let full = args.get(1).is_some_and(|a| a == "fullscreen");
     let secs: u64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(20);
-    let wav = tone();
+    let beat = args.iter().any(|a| a == "beat");
+    let wav = tone(beat);
     let noisy = args.iter().any(|a| a == "noisy");
     let (mut px, mut seed) = (vec![0u32; 480 * 270], 7u32);
     unsafe {
@@ -89,6 +91,9 @@ fn main() {
             fill(RECT { left: r.right - 12, ..r }, 0x0000_FF00);
             let x = (frame * 8) as i32 % r.right.max(1);
             fill(RECT { left: x, top: r.bottom / 2 - 60, right: x + 60, bottom: r.bottom / 2 + 60 }, 0x0000_C8FF);
+            if beat && start.elapsed().subsec_millis() < 100 {
+                fill(RECT { left: 12, top: 0, right: r.right - 12, bottom: r.bottom / 4 }, 0x00FF_FFFF);
+            }
             if noisy {
                 // Hard-to-compress moving speckle, like foliage or rain.
                 for p in px.iter_mut() {

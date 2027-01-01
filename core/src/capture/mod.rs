@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod compose;
 pub mod d3d;
+pub mod delay;
 pub mod device;
 pub mod encoder;
+pub mod hold;
 pub mod monitors;
 pub mod mux;
 pub mod screen;

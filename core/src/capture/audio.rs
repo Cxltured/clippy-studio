@@ -68,14 +68,14 @@ pub fn default_microphone() -> Option<String> {
 type Warn = Arc<dyn Fn(Source, Option<String>) + Send + Sync>;
 
 /// Starts listening. Trouble is reported through `warn` (`None` once it works) and retried; video never stops for it.
-/// `volume` is in percent and can change at any time.
-pub fn listen(src: Source, line: Arc<Mutex<AudioTimeline>>, epoch: i64, stop: Arc<AtomicBool>, volume: Arc<AtomicU32>, warn: Warn) -> Option<JoinHandle<()>> {
+/// `volume` is in percent and `hold` in ms. Both can change at any time.
+pub fn listen(src: Source, line: Arc<Mutex<AudioTimeline>>, epoch: i64, stop: Arc<AtomicBool>, volume: Arc<AtomicU32>, hold: Arc<AtomicU32>, warn: Warn) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("clippy-audio".into())
         .spawn(move || {
             init_thread();
             while !stop.load(Ordering::Relaxed) {
-                match capture(&src, &line, epoch, &stop, &volume, &warn) {
+                match capture(&src, &line, epoch, &stop, &volume, &hold, &warn) {
                     Ok(()) => continue,
                     Err(e) => warn(src.clone(), Some(explain(&src, &e))),
                 }
@@ -104,7 +104,7 @@ fn explain(src: &Source, e: &windows::core::Error) -> String {
     }
 }
 
-fn capture(src: &Source, line: &Mutex<AudioTimeline>, epoch: i64, stop: &AtomicBool, volume: &AtomicU32, warn: &Warn) -> Result<()> {
+fn capture(src: &Source, line: &Mutex<AudioTimeline>, epoch: i64, stop: &AtomicBool, volume: &AtomicU32, hold: &AtomicU32, warn: &Warn) -> Result<()> {
     unsafe {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -199,6 +199,7 @@ fn capture(src: &Source, line: &Mutex<AudioTimeline>, epoch: i64, stop: &AtomicB
                 };
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !data.is_null() {
                     let s = std::slice::from_raw_parts(data.cast::<i16>(), frames as usize * 2);
+                    let pos = pos + hold.load(Ordering::Relaxed) as i64 * SAMPLE_RATE / 1000;
                     match volume.load(Ordering::Relaxed) as i32 {
                         100 => line.lock().unwrap().add(pos, s),
                         v => line.lock().unwrap().add(pos, &s.iter().map(|x| (*x as i32 * v / 100).clamp(-32768, 32767) as i16).collect::<Vec<_>>()),

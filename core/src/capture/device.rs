@@ -2,9 +2,9 @@
 //! A device is opened once and shared, so the recorder and the Sources screen can both use it.
 use super::d3d::{Gpu, Scaler};
 use super::encoder::video_type;
-use super::init_thread;
+use super::{delay, init_thread, now};
 use super::session::friendly;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::core::{implement, Error, Interface, Ref, Result, GUID, HRESULT, PWSTR};
@@ -119,6 +119,8 @@ pub struct Picture {
     pub texture: ID3D11Texture2D,
     pub slice: u32,
     pub size: (u32, u32),
+    /// When it arrived.
+    at: i64,
     _sample: Option<IMFSample>,
 }
 
@@ -388,7 +390,7 @@ impl Arrivals_Impl {
         if let Ok(b) = s.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() {
             let mut raw = std::ptr::null_mut();
             b.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
-            return Ok(Picture { texture: ID3D11Texture2D::from_raw(raw), slice: b.GetSubresourceIndex()?, size, _sample: Some(s.clone()) });
+            return Ok(Picture { texture: ID3D11Texture2D::from_raw(raw), slice: b.GetSubresourceIndex()?, size, at: now(), _sample: Some(s.clone()) });
         }
         // Came through ordinary memory. Rows are packed once the buffer is made continuous.
         let (b, (w, h)) = (s.ConvertToContiguousBuffer()?, size);
@@ -400,7 +402,7 @@ impl Arrivals_Impl {
             self.gpu.ctx.UpdateSubresource(&texture, 0, None, p.cast(), w, 0);
         }
         b.Unlock()?;
-        if whole { Ok(Picture { texture, slice: 0, size, _sample: None }) } else { Err(E_FAIL.into()) }
+        if whole { Ok(Picture { texture, slice: 0, size, at: now(), _sample: None }) } else { Err(E_FAIL.into()) }
     }
 }
 
@@ -510,6 +512,64 @@ unsafe fn shrink(tools: &mut Option<Tools>, pic: &Picture) -> Result<(u32, u32, 
     Ok((t.size.0, t.size.1, px))
 }
 
+/// Watches a card or camera while the screen it can see flashes, to measure how late it is.
+pub struct Watch {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<std::result::Result<Vec<delay::Seen>, String>>,
+}
+
+impl Watch {
+    pub fn start(id: String, name: String) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let thread = std::thread::spawn(move || {
+            init_thread();
+            let (d, mut seen, mut tools, mut out) = (open(&id, &name, None), 0, None, vec![]);
+            let begun = Instant::now();
+            // Times are compared with the clock of the window that flashes.
+            let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0 - now() as f64 / 10_000.0;
+            while !st.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(15) {
+                if let Some(p) = d.latest(&mut seen) {
+                    let (w, h, px) = unsafe { shrink(&mut tools, &p) }.map_err(|e| friendly(&e))?;
+                    out.push((clock + p.at as f64 / 10_000.0, blocks(&px, w as usize, h as usize)));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            match d.trouble() {
+                Some((why, _)) if out.len() < 30 => Err(why),
+                _ => Ok(out),
+            }
+        });
+        Self { stop, thread }
+    }
+
+    /// How late it is in ms, from the moments the screen changed.
+    pub fn finish(self, flashes: &[(f64, bool)]) -> std::result::Result<u32, String> {
+        self.stop.store(true, Ordering::Relaxed);
+        #[allow(unused_mut)]
+        let mut frames = self.thread.join().map_err(|_| "Measuring stopped unexpectedly.")??;
+        // The stand-in card can't see a screen, so it pretends to.
+        #[cfg(feature = "fake-device")]
+        if let Some(late) = std::env::var("CLIPPY_FAKE_LATE").ok().and_then(|v| v.parse::<f64>().ok()) {
+            for (t, px) in &mut frames {
+                let on = flashes.iter().rev().find(|f| f.0 <= *t - late).is_some_and(|f| f.1);
+                px.fill(if on { 220 } else { 20 });
+            }
+        }
+        delay::find(&frames, flashes).ok_or_else(|| "It didn't see the flashes. Check that it's showing this screen, then try again.".into())
+    }
+}
+
+/// How bright each part of a small picture is, in 32 by 18 parts.
+fn blocks(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (bw, bh) = ((w / 32).max(1), (h / 18).max(1));
+    let part = |x: usize, y: usize| {
+        let sum: u32 = (y * bh..(y + 1) * bh).flat_map(|r| (x * bw..(x + 1) * bw).map(move |c| (r * w + c) * 4)).map(|i| px.get(i..i + 3).map_or(0, |p| p[0] as u32 + 2 * p[1] as u32 + p[2] as u32)).sum();
+        (sum / 4 / (bw * bh) as u32) as u8
+    };
+    (0..18).flat_map(|y| (0..32).map(move |x| (x, y))).map(|(x, y)| part(x, y)).collect()
+}
+
 fn to_rgba(nv12: &[u8], pitch: usize, w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h * 4);
     for y in 0..h {
@@ -565,6 +625,14 @@ mod tests {
         assert_eq!(to_rgba(&[16, 235, 16, 235, 128, 128], 2, 2, 2)[..8], [0, 0, 0, 255, 254, 254, 254, 255]);
         let red = to_rgba(&[63, 63, 63, 63, 102, 240], 2, 2, 2);
         assert!(red[0] > 245 && red[1] < 8 && red[2] < 8, "{red:?}");
+    }
+
+    #[test]
+    fn brightness_is_measured_where_it_is() {
+        let px: Vec<u8> = (0..270).flat_map(|y| (0..480).flat_map(move |x| if x < 240 && y < 135 { [200, 200, 200, 255] } else { [10, 10, 10, 255] })).collect();
+        let b = blocks(&px, 480, 270);
+        assert_eq!((b.len(), b[0], b[15], b[16], b[8 * 32], b[9 * 32]), (576, 200, 200, 10, 200, 10));
+        assert_eq!(blocks(&[], 0, 0).len(), 576, "never panics");
     }
 
     #[test]

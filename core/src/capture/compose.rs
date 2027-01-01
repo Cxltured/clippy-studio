@@ -2,10 +2,12 @@
 //! copied onto the frame, or blended onto it if something behind it should show. It all stays on the graphics card, and with no sources nothing here runs.
 use super::d3d::{Gpu, Scaler};
 use super::device::{self, Device, Want};
+use super::hold::Line;
 use super::screen::Target;
 use super::wgc::WindowCapture;
 use super::{init_thread, monitors};
 use crate::detect::watch;
+use crate::ring::SECOND;
 use crate::settings::{Blend, Feed, Layer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,13 +43,14 @@ pub fn find_window(exe: &str, title: &str) -> Option<watch::AppInfo> {
 #[derive(Default)]
 pub struct Wanted {
     version: AtomicU64,
-    layers: Mutex<Vec<Layer>>,
+    /// Each with how long it's held back, in ms.
+    layers: Mutex<Vec<(Layer, u32)>>,
     trouble: Mutex<Vec<String>>,
 }
 
 impl Wanted {
-    pub fn set(&self, all: &[Layer]) {
-        let on: Vec<Layer> = all.iter().filter(|l| l.on).cloned().collect();
+    pub fn set(&self, all: &[Layer], holds: &[u32]) {
+        let on: Vec<_> = all.iter().cloned().zip(holds.iter().copied()).filter(|l| l.0.on).collect();
         let mut now = self.layers.lock().unwrap();
         if *now != on {
             *now = on;
@@ -91,12 +94,27 @@ struct Tile {
     view: Option<ID3D11ShaderResourceView>,
 }
 
+impl Tile {
+    fn new(gpu: &Gpu, (w, h): (u32, u32), plain: bool) -> Result<Self> {
+        if plain {
+            return Ok(Self { texture: gpu.texture(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?, view: None });
+        }
+        let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
+        let mut view = None;
+        unsafe { gpu.device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+        Ok(Self { texture, view })
+    }
+}
+
 struct Drawn {
     layer: Layer,
     at: RECT,
     from: From,
     scaler: Option<Scaler>,
     tile: Option<Tile>,
+    /// Newer pictures, while another source that runs late catches up.
+    line: Line<Tile>,
+    hold: i64,
     /// The tile has a picture in it, or the image has loaded.
     ready: bool,
     broken: Option<String>,
@@ -139,7 +157,8 @@ impl Composer {
         self.version = v;
         let list = self.wanted.layers.lock().unwrap().clone();
         let mut old = std::mem::take(&mut self.drawn);
-        for layer in list {
+        for (layer, hold) in list {
+            let hold = hold as i64 * SECOND / 1000;
             let at = place(&layer, self.size);
             let d = match old.iter().position(|d| d.layer.key == layer.key && d.layer.input.feed == layer.input.feed) {
                 Some(i) => {
@@ -147,10 +166,10 @@ impl Composer {
                     if size(&d.at) != size(&at) || d.layer.blend.is_plain() != layer.blend.is_plain() {
                         d.resized(self.want(&at));
                     }
-                    (d.layer, d.at) = (layer, at);
+                    (d.layer, d.at, d.hold) = (layer, at, hold);
                     d
                 }
-                None => Drawn { from: self.start(&layer.input.feed, &at), layer, at, scaler: None, tile: None, ready: false, broken: None },
+                None => Drawn { from: self.start(&layer.input.feed, &at), layer, at, scaler: None, tile: None, line: Line::default(), hold, ready: false, broken: None },
             };
             self.drawn.push(d);
         }
@@ -175,12 +194,13 @@ impl Composer {
         }
     }
 
-    /// Fetches new pictures. True if the frame has to be put together again.
-    pub fn update(&mut self) -> bool {
+    /// Fetches new pictures for the frame at `now`. True if it has to be put together again.
+    pub fn update(&mut self, now: i64) -> bool {
+        let half = SECOND / self.fps as i64 / 2;
         let mut new = false;
         for d in &mut self.drawn {
             if d.broken.is_none() {
-                match d.update(&self.gpu) {
+                match d.update(&self.gpu, now, half) {
                     Ok(n) => new |= n,
                     // One bad source must never cost someone their clip.
                     Err(e) => {
@@ -200,8 +220,9 @@ impl Composer {
                     From::Window(f) => f.signals.lock().unwrap().lost,
                     From::Image(_) => false,
                 };
-                if gone && std::mem::take(&mut d.ready) {
-                    new = true;
+                if gone {
+                    d.line.clear();
+                    new |= std::mem::take(&mut d.ready);
                 }
             }
             *self.wanted.trouble.lock().unwrap() = trouble;
@@ -243,6 +264,7 @@ impl Drawn {
             return;
         }
         (self.scaler, self.tile, self.ready) = (None, None, false);
+        self.line.clear();
         match &mut self.from {
             From::Device(d, seen) => {
                 *seen = 0;
@@ -256,32 +278,57 @@ impl Drawn {
         }
     }
 
-    fn update(&mut self, gpu: &Gpu) -> Result<bool> {
-        let (to, plain) = (size(&self.at), self.layer.blend.is_plain());
+    /// True if it looks different from before. `half` is half the time one frame lasts.
+    fn update(&mut self, gpu: &Gpu, now: i64, half: i64) -> Result<bool> {
+        let mut new = false;
         match &mut self.from {
             From::Image(s) => {
-                let new = !self.ready && matches!(s.0.get(), Some(Ok(_)));
+                new = !self.ready && matches!(s.0.get(), Some(Ok(_)));
                 self.ready |= new;
-                Ok(new)
+                return Ok(new);
             }
             From::Device(d, seen) => {
-                let Some(p) = d.latest(seen) else { return Ok(false) };
-                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to, plain)?;
-                s.blit(&p.texture, p.slice, cover(p.area(), to), t)?;
-                self.ready = true;
-                Ok(true)
+                if let Some(p) = d.latest(seen) {
+                    new = self.take(gpu, &p.texture, p.slice, p.area(), now)?;
+                }
             }
             From::Window(f) => {
+                let f = f.clone();
                 // The finder only holds this for a moment, while it swaps in a new window. Try next time instead of waiting.
-                let Ok(mut slot) = f.slot.try_lock() else { return Ok(false) };
-                let Some(c) = slot.as_mut() else { return Ok(false) };
-                let Some(p) = c.0.latest()? else { return Ok(false) };
-                let (s, t) = tools(&mut self.scaler, &mut self.tile, gpu, to, plain)?;
-                s.blit(&p.texture, 0, cover(p.crop, to), t)?;
-                self.ready = true;
-                Ok(true)
+                let slot = f.slot.try_lock();
+                if let Some(p) = slot.ok().and_then(|mut s| s.as_mut().map(|c| c.0.latest())).transpose()?.flatten() {
+                    new = self.take(gpu, &p.texture, 0, p.crop, now)?;
+                }
             }
         }
+        if let Some(t) = self.line.due(now + half, self.hold) {
+            if let Some(old) = self.tile.replace(t) {
+                self.line.give_back(old);
+            }
+            (self.ready, new) = (true, true);
+        }
+        Ok(new)
+    }
+
+    /// Scales a new picture to size. True if it shows straight away.
+    fn take(&mut self, gpu: &Gpu, from: &ID3D11Texture2D, slice: u32, area: RECT, now: i64) -> Result<bool> {
+        let (to, plain) = (size(&self.at), self.layer.blend.is_plain());
+        if self.scaler.is_none() {
+            self.scaler = Some(if plain { Scaler::filling(gpu, to)? } else { Scaler::colours(gpu, to)? });
+        }
+        let used = if self.hold > 0 { self.line.spare() } else { self.tile.take() };
+        let tile = match used {
+            Some(t) => t,
+            None => Tile::new(gpu, to, plain).or_else(|e| self.line.oldest().ok_or(e))?,
+        };
+        self.scaler.as_mut().unwrap().blit(from, slice, cover(area, to), &tile.texture)?;
+        if self.hold > 0 {
+            self.line.push(now, tile);
+            return Ok(false);
+        }
+        self.line.clear();
+        (self.tile, self.ready) = (Some(tile), true);
+        Ok(true)
     }
 
     fn trouble(&self) -> Option<String> {
@@ -291,24 +338,6 @@ impl Drawn {
             From::Image(s) => matches!(s.0.get(), Some(Err(_))).then(|| format!("The image {} can't be read.", self.layer.input.feed.name())),
         })
     }
-}
-
-fn tools<'a>(s: &'a mut Option<Scaler>, t: &'a mut Option<Tile>, gpu: &Gpu, to: (u32, u32), plain: bool) -> Result<(&'a mut Scaler, &'a ID3D11Texture2D)> {
-    if s.is_none() {
-        let (tile, scaler);
-        if plain {
-            tile = Tile { texture: gpu.texture(to.0, to.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?, view: None };
-            scaler = Scaler::filling(gpu, to)?;
-        } else {
-            let texture = gpu.texture(to.0, to.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)?;
-            let mut view = None;
-            unsafe { gpu.device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
-            tile = Tile { texture, view };
-            scaler = Scaler::colours(gpu, to)?;
-        }
-        (*t, *s) = (Some(tile), Some(scaler));
-    }
-    Ok((s.as_mut().unwrap(), &t.as_ref().unwrap().texture))
 }
 
 /// What the shader needs to know about a layer. Laid out as `Mix` in overlay.hlsl, and the same sums as `cutOut` in
@@ -605,11 +634,13 @@ mod tests {
         let w = Wanted::default();
         let mut off = layer(0.0, 0.0, 0.5, 0.5);
         off.on = false;
-        w.set(&[off.clone()]);
+        w.set(&[off.clone()], &[0]);
         assert_eq!(w.version.load(Ordering::Relaxed), 0);
         off.on = true;
-        w.set(&[off.clone()]);
-        w.set(&[off]);
+        w.set(&[off.clone()], &[0]);
+        w.set(&[off.clone()], &[0]);
         assert_eq!(w.version.load(Ordering::Relaxed), 1);
+        w.set(&[off], &[20]);
+        assert_eq!(w.version.load(Ordering::Relaxed), 2, "a new delay counts");
     }
 }

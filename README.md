@@ -16,6 +16,10 @@ Press **Sources** at the top of the window.
 - **Transparency** makes any of them see-through. **Remove background** leaves one colour out: the white around a logo, a
   green screen, or a plain window background. It finds the colour by itself for images and cameras, or press **Pick
   colour** and click it. PNGs keep the see-through parts they already have.
+- **Delay**: capture cards run a little late. Set **How late it is** in milliseconds, or press **Measure it**, and your
+  game, its sound, your mic and the other sources wait so everything lines up. **Extra delay** holds just the main picture
+  and your mic back. Measuring flashes the window black and white, and the card or camera has to see that: plug the card
+  into this PC like a second monitor once. The answer is kept for that card, also when a console is plugged in again.
 - Changes show up in the recording straight away, without losing the replay or stopping a recording.
 - A source that's unplugged or closed is left out, and comes back by itself.
 - Cards, windows and the main picture can have sound, each with its own volume.

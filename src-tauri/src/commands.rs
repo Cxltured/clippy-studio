@@ -443,6 +443,19 @@ pub fn device_look(id: String, name: String) -> R<Response> {
     }))
 }
 
+/// Starts watching a card or camera, while the Sources screen flashes for it to see.
+#[tauri::command(async)]
+pub fn watch_flashes(s: State<App>, id: String, name: String) {
+    *s.watch.lock().unwrap() = Some(device::Watch::start(id, name));
+}
+
+/// How late it is in ms, from the moments the screen changed and whether it became white. Empty stops without an answer.
+#[tauri::command(async)]
+pub fn measured_delay(s: State<App>, flashes: Vec<(f64, bool)>) -> R<u32> {
+    let watch = s.watch.lock().unwrap().take();
+    watch.ok_or("Nothing was being measured.")?.finish(&flashes)
+}
+
 /// Asks for an image and keeps a copy. Returns the copy's file name, what the image was called, and its shape.
 #[tauri::command(async)]
 pub fn add_image(window: WebviewWindow) -> R<Option<(String, String, u32, u32)>> {

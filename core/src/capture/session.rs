@@ -3,12 +3,13 @@ use super::audio::{default_microphone, listen, Source};
 use super::compose::{Composer, Wanted};
 use super::d3d::{Gpu, Scaler};
 use super::encoder::{sequence_header, Encoder, MAX_IN_FLIGHT};
+use super::hold::Line;
 use super::mux::{Mp4Writer, VideoInfo};
 use super::monitors::Monitor;
 use super::screen::{Capture, Target};
 use super::{init_thread, now};
 use crate::ring::{AudioTimeline, Packet, PacketRing, SAMPLE_RATE, SECOND};
-use crate::settings::{Feed, Input, Settings};
+use crate::settings::{Feed, Holds, Input, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -33,12 +34,16 @@ struct Shared {
     warnings: Mutex<Vec<(Source, String)>>,
     failed: Mutex<Option<String>>,
     layers: Arc<Wanted>,
+    /// How long the main picture, and the microphone, are held back for a source that runs late. In ms.
+    hold: AtomicU32,
+    live: AtomicU32,
 }
 
 /// One sound being listened to.
 struct Heard {
     source: Source,
     volume: Arc<AtomicU32>,
+    hold: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
 }
 
@@ -50,6 +55,8 @@ pub struct Session {
     epoch: i64,
     /// The sounds of the main picture, and the microphone.
     main: Vec<(Source, u32)>,
+    /// The chosen source, or `None` for a game or the desktop.
+    feed: Option<Feed>,
     heard: Vec<Heard>,
 }
 
@@ -75,18 +82,19 @@ fn sound_of(i: &Input) -> Option<(Source, u32)> {
     }
 }
 
-/// Everything to listen to, each thing once.
-fn sounds(main: &[(Source, u32)], s: &Settings, default_mic: Option<&str>) -> Vec<(Source, u32)> {
-    let mut all = main.to_vec();
+/// Everything to listen to, each thing once: what, how loud, and how long to hold it back.
+fn sounds(main: &[(Source, u32)], s: &Settings, holds: &Holds, default_mic: Option<&str>) -> Vec<(Source, u32, u32)> {
+    let hold = |src: &Source| if matches!(src, Source::Mic(_) | Source::Friends) { holds.live } else { holds.main };
+    let mut all: Vec<_> = main.iter().map(|(src, vol)| (src.clone(), *vol, hold(src))).collect();
     let mic = if s.mic_device.is_empty() { default_mic.unwrap_or_default() } else { &s.mic_device };
-    for (src, vol) in s.layers.iter().filter(|l| l.on).filter_map(|l| sound_of(&l.input)) {
+    for ((src, vol), hold) in s.layers.iter().zip(&holds.layers).filter(|(l, _)| l.on).filter_map(|(l, h)| Some((sound_of(&l.input)?, *h))) {
         let twice = match &src {
             Source::Input { id, .. } => s.mic && id == mic || all.iter().any(|a| matches!(&a.0, Source::Input { id: other, .. } if other == id)),
             // A desktop recording already hears every program.
             _ => all.iter().any(|a| a.0 == src || a.0 == Source::Speakers),
         };
         if !twice {
-            all.push((src, vol));
+            all.push((src, vol, hold));
         }
     }
     all
@@ -96,7 +104,7 @@ impl Session {
     pub fn start(hwnd: HWND, pid: u32, settings: &Settings) -> Result<Self, String> {
         let s = settings;
         let sound = [s.game_audio.then_some((Source::Game(pid), 100)), microphone(s), s.friends.then_some((Source::Friends, 100))];
-        Self::begin(Target::Window(hwnd.0 as isize), sound.into_iter().flatten().collect(), settings)
+        Self::begin(Target::Window(hwnd.0 as isize), None, sound.into_iter().flatten().collect(), settings)
     }
 
     /// A capture card, window or monitor chosen as the main picture.
@@ -113,13 +121,13 @@ impl Session {
         if settings.friends && !matches!(input.feed, Feed::Monitor { .. }) {
             sound.push((Source::Friends, 100));
         }
-        Self::begin(target, sound, settings)
+        Self::begin(target, Some(input.feed.clone()), sound, settings)
     }
 
     /// Everything on a monitor and everything the PC plays, until told to stop.
     pub fn desktop(monitor: Monitor, path: &Path, settings: &Settings) -> Result<Self, String> {
         let sound = [(Source::Speakers, 100), (Source::Calls, 100)].into_iter().chain(microphone(settings)).collect();
-        let mut s = Self::begin(Target::Monitor(monitor), sound, settings)?;
+        let mut s = Self::begin(Target::Monitor(monitor), None, sound, settings)?;
         // The first picture has to come through the encoder before a file can start.
         for _ in 0..150 {
             if s.shared.header.get().is_some() {
@@ -137,20 +145,22 @@ impl Session {
         Ok(s)
     }
 
-    fn begin(target: Target, main: Vec<(Source, u32)>, settings: &Settings) -> Result<Self, String> {
+    fn begin(target: Target, feed: Option<Feed>, main: Vec<(Source, u32)>, settings: &Settings) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             settings: settings.clone(),
             header: OnceLock::new(),
             ring: Mutex::new(PacketRing::new(settings.clip_seconds)),
-            sound: Arc::new(Mutex::new(AudioTimeline::new(settings.clip_seconds + 4))),
+            sound: Arc::new(Mutex::new(AudioTimeline::new(settings.clip_seconds + 6))),
             recorder: Mutex::new(None),
             frames: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             warnings: Mutex::new(vec![]),
             failed: Mutex::new(None),
             layers: Arc::default(),
+            hold: AtomicU32::new(0),
+            live: AtomicU32::new(0),
         });
-        shared.layers.set(&settings.layers);
+        shared.line_up(settings, &settings.holds(feed.as_ref()));
         let stop = Arc::new(AtomicBool::new(false));
         let epoch = now();
         let mut threads = vec![];
@@ -170,7 +180,7 @@ impl Session {
                 })
                 .map_err(|e| e.to_string())?,
         );
-        let mut session = Self { shared, stop, threads, recording: None, epoch, main, heard: vec![] };
+        let mut session = Self { shared, stop, threads, recording: None, epoch, main, feed, heard: vec![] };
         rx.recv_timeout(Duration::from_secs(8)).unwrap_or_else(|_| Err("The capture took too long to start.".into()))?;
 
         session.tune(settings);
@@ -179,9 +189,10 @@ impl Session {
 
     /// Takes in changes to the sources on top, picture and sound, without stopping anything.
     pub fn tune(&mut self, settings: &Settings) {
-        self.shared.layers.set(&settings.layers);
+        let holds = settings.holds(self.feed.as_ref());
+        self.shared.line_up(settings, &holds);
         let mic = (settings.mic && settings.mic_device.is_empty() && settings.layers.iter().any(|l| l.on && !l.input.sound.is_empty())).then(default_microphone).flatten();
-        let want = sounds(&self.main, settings, mic.as_deref());
+        let want = sounds(&self.main, settings, &holds, mic.as_deref());
         self.heard.retain(|h| {
             let keep = want.iter().any(|w| w.0 == h.source);
             if !keep {
@@ -189,12 +200,13 @@ impl Session {
             }
             keep
         });
-        for (source, percent) in want {
+        for (source, percent, hold) in want {
             if let Some(h) = self.heard.iter().find(|h| h.source == source) {
                 h.volume.store(percent, Ordering::Relaxed);
+                h.hold.store(hold, Ordering::Relaxed);
                 continue;
             }
-            let h = Heard { source: source.clone(), volume: Arc::new(AtomicU32::new(percent)), stop: Arc::default() };
+            let h = Heard { source: source.clone(), volume: Arc::new(AtomicU32::new(percent)), hold: Arc::new(AtomicU32::new(hold)), stop: Arc::default() };
             let sh = self.shared.clone();
             let warn = Arc::new(move |src: Source, text: Option<String>| {
                 let mut w = sh.warnings.lock().unwrap();
@@ -202,7 +214,7 @@ impl Session {
                 w.extend(text.map(|t| (src, t)));
             });
             self.threads.retain(|t| !t.is_finished());
-            self.threads.extend(listen(source, self.shared.sound.clone(), self.epoch, h.stop.clone(), h.volume.clone(), warn));
+            self.threads.extend(listen(source, self.shared.sound.clone(), self.epoch, h.stop.clone(), h.volume.clone(), h.hold.clone(), warn));
             self.heard.push(h);
         }
     }
@@ -228,13 +240,21 @@ impl Session {
         (self.shared.frames.load(Ordering::Relaxed), self.shared.skipped.load(Ordering::Relaxed))
     }
 
-    /// Takes the buffer now and writes it on another thread. The result is the clip's length in seconds.
+    /// Takes the buffer and writes it on another thread. The result is the clip's length in seconds.
     pub fn save_clip(&self, path: &Path) -> JoinHandle<Result<f64, String>> {
-        let packets = self.shared.ring.lock().unwrap().last(self.shared.settings.clip_seconds);
+        let now = self.shared.clone();
+        let take = move || now.ring.lock().unwrap().last(now.settings.clip_seconds);
         let (sh, path) = (self.shared.clone(), path.to_path_buf());
+        let held = sh.live.load(Ordering::Relaxed);
+        let taken = (held == 0).then(&take);
         std::thread::spawn(move || {
             init_thread();
             crate::yield_to_game();
+            // What happened just before the key was pressed is still waiting for a late source.
+            let packets = taken.unwrap_or_else(|| {
+                std::thread::sleep(Duration::from_millis(held as u64));
+                take()
+            });
             let (Some(first), Some(last)) = (packets.first(), packets.last()) else {
                 return Err("Nothing recorded yet. Give it a second after the game opens.".into());
             };
@@ -318,6 +338,12 @@ impl Drop for Session {
 }
 
 impl Shared {
+    fn line_up(&self, s: &Settings, holds: &Holds) {
+        self.hold.store(holds.main, Ordering::Relaxed);
+        self.live.store(holds.live, Ordering::Relaxed);
+        self.layers.set(&s.layers, &holds.layers);
+    }
+
     fn info(&self) -> Result<VideoInfo, String> {
         let s = &self.settings;
         Ok(VideoInfo {
@@ -374,6 +400,8 @@ fn video_loop(target: Target, epoch: i64, sh: &Arc<Shared>, stop: &AtomicBool, r
     let mut composer = Composer::new(gpu.clone(), size, s.fps, sh.layers.clone());
     // The main picture on its own, kept only while something is drawn on top of it.
     let mut base: Option<ID3D11Texture2D> = None;
+    // And the ones after it, while it's held back for a source that runs late.
+    let mut line: Line<ID3D11Texture2D> = Line::default();
     let _ = ready.send(Ok(()));
 
     let step = SECOND / s.fps as i64;
@@ -384,8 +412,9 @@ fn video_loop(target: Target, epoch: i64, sh: &Arc<Shared>, stop: &AtomicBool, r
         // After a long stall, carry on from now rather than rushing to catch up.
         tick = tick.max((now() - epoch) / step);
         if encoder.ready() {
+            let (at, hold) = (tick * step, sh.hold.load(Ordering::Relaxed) as i64 * SECOND / 1000);
             let mut redraw = composer.sync();
-            if composer.active() && base.is_none() {
+            if (composer.active() || hold > 0) && base.is_none() {
                 let clean = gpu.texture(size.0, size.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET)?;
                 if have {
                     unsafe { gpu.ctx.CopyResource(&clean, &pool[slot]) };
@@ -393,18 +422,36 @@ fn video_loop(target: Target, epoch: i64, sh: &Arc<Shared>, stop: &AtomicBool, r
                 base = Some(clean);
             }
             let new = capture.latest()?;
-            if let Some(clean) = &base {
-                if let Some(f) = &new {
-                    scaler.blit(&f.texture, f.slice, f.crop, clean)?;
+            if let Some(clean) = &mut base {
+                match &new {
+                    Some(f) if hold > 0 => {
+                        let t = match line.spare() {
+                            Some(t) => t,
+                            // Out of graphics memory: a shorter delay beats no clip.
+                            None => gpu.texture(size.0, size.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET).or_else(|e| line.oldest().ok_or(e))?,
+                        };
+                        scaler.blit(&f.texture, f.slice, f.crop, &t)?;
+                        line.push(at, t);
+                    }
+                    Some(f) => {
+                        line.clear();
+                        scaler.blit(&f.texture, f.slice, f.crop, clean)?;
+                        (have, redraw) = (true, true);
+                    }
+                    None => {}
+                }
+                if let Some(t) = line.due(at + step / 2, hold) {
+                    line.give_back(std::mem::replace(clean, t));
                     (have, redraw) = (true, true);
                 }
-                redraw |= composer.update();
+                redraw |= composer.update(at);
                 if have && redraw {
                     slot = (slot + 1) % pool.len();
                     composer.draw(clean, &pool[slot])?;
                 }
-                if !composer.active() {
+                if !composer.active() && hold == 0 && line.is_empty() {
                     base = None;
+                    line.clear();
                 }
             } else if let Some(f) = &new {
                 slot = (slot + 1) % pool.len();
@@ -464,10 +511,12 @@ mod tests {
             layers: vec![layer(1, true, card("a"), "in-a"), layer(2, true, card("b"), "in-a"), layer(3, true, card("c"), "my-mic"), layer(4, true, card("d"), ""), layer(5, false, card("e"), "in-e"), layer(6, true, chat, "on")],
             ..Default::default()
         };
-        let card_sound = (Source::Input { id: "in-a".into(), name: "Card".into() }, 70);
-        let game = vec![(Source::Game(1), 100), (Source::Mic(String::new()), 100)];
-        assert_eq!(sounds(&game, &s, Some("my-mic")), [game.clone(), vec![card_sound.clone(), (Source::App("chat.exe".into()), 70)]].concat());
-        let pc = vec![(Source::Speakers, 100)];
-        assert_eq!(sounds(&pc, &s, Some("my-mic")), [pc.clone(), vec![card_sound]].concat(), "the PC's sound already has the chat in it");
+        let card_sound = (Source::Input { id: "in-a".into(), name: "Card".into() }, 70, 0);
+        // The card is late, so the game, the mic and the chat all wait for it.
+        let s = Settings { late: [("device:a".to_string(), 90)].into(), ..s };
+        let heard = |main: &[(Source, u32)]| sounds(main, &s, &s.holds(None), Some("my-mic"));
+        let game = [(Source::Game(1), 100), (Source::Mic(String::new()), 100)];
+        assert_eq!(heard(&game), [(Source::Game(1), 100, 90), (Source::Mic(String::new()), 100, 90), card_sound.clone(), (Source::App("chat.exe".into()), 70, 90)]);
+        assert_eq!(heard(&[(Source::Speakers, 100)]), [(Source::Speakers, 100, 90), card_sound], "the PC's sound already has the chat in it");
     }
 }
