@@ -1,7 +1,8 @@
 # Clippy Studio
 
-Clippy with sources: put capture cards, webcams, windows and images on top of your gameplay. For Windows 10 and 11. The app
-never goes online.
+**[Download the newest version](https://github.com/Cxltured/clippy-studio/releases/latest)** (the file ending in `setup.exe`), for Windows 10 and 11.
+
+Clippy with sources: put capture cards, webcams, windows and images on top of your gameplay. The app never goes online.
 
 It installs next to the normal Clippy, with its own settings and its own clips folder (`Videos\Clippy Studio`). Run one
 of the two at a time: together they'd record every game twice and fight over the same shortcuts.
@@ -19,6 +20,8 @@ Press **Sources** at the top of the window.
 Sources are only put into the clip. Nothing is drawn on the game's screen.
 
 ### Capture cards
+- **Not tested with a real capture card or webcam yet**, only with a stand-in. If yours doesn't work, please
+  [open an issue](https://github.com/Cxltured/clippy-studio/issues) with its name.
 - Works with cards and webcams that Windows shows as a camera (plug and play, "UVC"). Cards that only work in their
   maker's own program won't show up.
 - Some cards can only be used by one program at a time. Close OBS or the maker's program first.
